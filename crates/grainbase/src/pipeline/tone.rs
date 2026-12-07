@@ -10,6 +10,15 @@ use std::fmt;
 /// Number of measured patches in the neutral ramp.
 pub const KNOTS: usize = 6;
 
+/// The shoulder's density width as a share of the ramp's density span.
+///
+/// A print bends toward its Dmax over a range proportional to the tonal range it
+/// carries. Measured against the maintainer's sunlit frame: with the last
+/// segment's slope the red shoulder reaches 1.0 within 0.15 logD, so highlights
+/// a stop above the chart clip; at half the ramp span the same frame keeps its
+/// texture, matching the lab's rolloff.
+const SHOULDER_SPAN_SHARE: f32 = 0.5;
+
 /// A per-channel monotone curve from corrected density to linear print tone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToneCurve {
@@ -145,14 +154,13 @@ impl ToneCurve {
         let last = KNOTS - 1;
         if density > knots[last] {
             let last_value = self.value[last];
-            let last_slope = self.slope[channel][last];
-            let scale = if last_slope > 0.0 {
-                // Bound the density scale so a noisy end slope cannot make the
-                // shoulder effectively vertical or flat.
-                ((1.0 - last_value) / last_slope).clamp(0.05, 0.5)
-            } else {
-                0.2
-            };
+            // The shoulder's width is a fraction of the measured ramp's own
+            // density span, not of the last measured segment. The print bends
+            // over a range proportional to its tonal range, and a frame exposed
+            // denser than the chart rides past the white knot: the last segment
+            // alone is too narrow there and crushes the highlights flat.
+            let span = (knots[last] - knots[0]).max(f32::MIN_POSITIVE);
+            let scale = (SHOULDER_SPAN_SHARE * span).clamp(0.05, 1.0);
             return 1.0 - (1.0 - last_value) * (-(density - knots[last]) / scale).exp();
         }
 
