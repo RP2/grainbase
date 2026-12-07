@@ -75,6 +75,7 @@ struct Cli {
     base_sample: Option<[f32; 4]>,
 
     /// Per-channel density white points `r,g,b`, overriding a profile's.
+    /// With a profile's measured tone curve, the ceiling no longer applies.
     ///
     /// The one knob that moves a color cast: a channel rendering too bright has
     /// its white point too low. Tune by eye against a known neutral in the
@@ -84,6 +85,7 @@ struct Cli {
     density_max: Option<[f32; 3]>,
 
     /// Per-channel density black points `r,g,b`, overriding a profile's.
+    /// With a measured tone curve, the floor still shifts the curve's input.
     #[arg(long, value_name = "R,G,B", value_parser = parse_base_rgb)]
     density_floor: Option<[f32; 3]>,
 
@@ -91,13 +93,15 @@ struct Cli {
     #[arg(long)]
     chroma_denoise: Option<f32>,
 
-    /// Per-channel print-curve contrast `r,g,b`, overriding a profile's. Above
-    /// 1 deepens shadows, below 1 lifts them.
+    /// Per-channel analytic print-curve contrast `r,g,b`, overriding a profile's.
+    /// Above 1 deepens shadows, below 1 lifts them. Must be passed together with
+    /// --pivot-density; together they disable a profile's measured tone curve.
     #[arg(long, value_name = "R,G,B", value_parser = parse_base_rgb)]
     gamma: Option<[f32; 3]>,
 
     /// Per-channel density a correctly exposed gray measures at `r,g,b`, for
-    /// the print curve's pivot. Needs --gamma.
+    /// the analytic print curve's pivot. Must be passed together with --gamma;
+    /// together they disable a profile's measured tone curve.
     #[arg(long, value_name = "R,G,B", value_parser = parse_base_rgb)]
     pivot_density: Option<[f32; 3]>,
 
@@ -326,12 +330,25 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    let analytic_curve_override = match (cli.gamma.is_some(), cli.pivot_density.is_some()) {
+        (true, true) => true,
+        (false, false) => false,
+        _ => {
+            eprintln!("--gamma and --pivot-density must be passed together");
+            return ExitCode::FAILURE;
+        }
+    };
     let settings =
         match load_profile(cli.profile.as_deref(), cli.mode.into()).map(|settings| Settings {
             density_max: cli.density_max.or(settings.density_max),
             density_floor: cli.density_floor.or(settings.density_floor),
             gamma: cli.gamma.or(settings.gamma),
             pivot_density: cli.pivot_density.or(settings.pivot_density),
+            tone_curve: if analytic_curve_override {
+                None
+            } else {
+                settings.tone_curve
+            },
             chroma_denoise: cli.chroma_denoise.unwrap_or(settings.chroma_denoise),
             ..settings
         }) {

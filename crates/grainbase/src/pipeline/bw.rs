@@ -24,6 +24,9 @@ const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 /// Per pixel, the three channels are collapsed to Rec. 709 luma, the base is
 /// collapsed the same way, and the resulting density is mapped through the same
 /// floor/ceiling/curve machinery as the color negative core. Output is gray.
+///
+/// A color-negative chart curve has no B&W meaning. Channel 0 is the historical
+/// convention, preserving the old curve shaping rather than silently flattening.
 #[must_use]
 pub fn render(image: &LinearImage, base: &FilmBase, settings: &Settings) -> LinearImage {
     // Channel 0 carries the single B&W value; the other two channels are ignored
@@ -41,7 +44,14 @@ pub fn render(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
     image.map_rgb(|pixel| {
         let luma = dot(pixel, LUMA);
         let density = density_of(luma, base_luma);
-        let value = render_density(density, floor, density_max, curve.as_ref(), 0);
+        let value = render_density(
+            density,
+            floor,
+            density_max,
+            curve.as_ref(),
+            settings.tone_curve.as_ref(),
+            0,
+        );
         [value; 3]
     })
 }
@@ -158,6 +168,25 @@ mod tests {
                     "luma is not monotonic at {i}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_measured_tone_curve_shapes_channel_zero() {
+        let curve = crate::pipeline::tone::ToneCurve::new(
+            [[0.0, 0.2, 0.4, 0.6, 0.8, 1.0]; 3],
+            [0.03, 0.15, 0.35, 0.55, 0.75, 0.9],
+        )
+        .expect("valid curve");
+        let settings = Settings {
+            tone_curve: Some(curve),
+            ..settings()
+        };
+        let source = image(&[[10f32.powf(-0.5); 3]]);
+        let result = render(&source, &base([1.0; 3]), &settings);
+        let expected = curve.evaluate(0, 0.5);
+        for channel in result.data {
+            assert_close(channel, expected);
         }
     }
 

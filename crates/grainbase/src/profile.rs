@@ -14,7 +14,10 @@
 
 use std::fmt;
 
-use crate::pipeline::{FilmMode, IDENTITY, Settings};
+use crate::pipeline::{
+    FilmMode, IDENTITY, Settings,
+    tone::{KNOTS, ToneCurve, ToneCurveError},
+};
 
 /// Format version, so an old profile can be rejected rather than misread.
 pub const VERSION: u32 = 1;
@@ -230,6 +233,20 @@ impl fmt::Display for Profile {
         if let Some([red, green, blue]) = self.settings.pivot_density {
             writeln!(f, "pivot_density = {red:.6} {green:.6} {blue:.6}")?;
         }
+        if let Some(curve) = self.settings.tone_curve.as_ref() {
+            write!(f, "tone_density =")?;
+            for channel in curve.density() {
+                for density in channel {
+                    write!(f, " {density}")?;
+                }
+            }
+            writeln!(f)?;
+            write!(f, "tone_value =")?;
+            for value in curve.value() {
+                write!(f, " {value}")?;
+            }
+            writeln!(f)?;
+        }
         writeln!(f, "# Rows are output channels, columns are dye densities.")?;
         writeln!(
             f,
@@ -267,6 +284,8 @@ impl Profile {
         let mut density_floor = None;
         let mut gamma = None;
         let mut pivot_density = None;
+        let mut tone_density = None;
+        let mut tone_value = None;
         let mut crosstalk = None;
 
         for (index, raw) in text.lines().enumerate() {
@@ -295,6 +314,12 @@ impl Profile {
                 "density_floor" => density_floor = Some(parse_floats::<3>(line, key, value)?),
                 "gamma" => gamma = Some(parse_floats::<3>(line, key, value)?),
                 "pivot_density" => pivot_density = Some(parse_floats::<3>(line, key, value)?),
+                "tone_density" => {
+                    tone_density = Some((line, parse_floats::<{ KNOTS * 3 }>(line, key, value)?));
+                }
+                "tone_value" => {
+                    tone_value = Some((line, parse_floats::<KNOTS>(line, key, value)?));
+                }
                 "crosstalk" => {
                     let flat = parse_floats::<9>(line, key, value)?;
                     crosstalk = Some([
@@ -317,6 +342,8 @@ impl Profile {
             return Err(ParseError::UnsupportedVersion { found });
         }
 
+        let tone_curve = parse_tone_curve(tone_density, tone_value)?;
+
         Ok(Self {
             film: film.ok_or(ParseError::MissingKey { key: "film" })?,
             camera: camera.ok_or(ParseError::MissingKey { key: "camera" })?,
@@ -331,11 +358,61 @@ impl Profile {
                 density_floor,
                 gamma,
                 pivot_density,
+                tone_curve,
                 crosstalk: crosstalk.ok_or(ParseError::MissingKey { key: "crosstalk" })?,
                 ..Settings::default()
             },
         })
     }
+}
+
+/// Parses the paired optional tone-curve keys.
+fn parse_tone_curve(
+    tone_density: Option<(usize, [f32; KNOTS * 3])>,
+    tone_value: Option<(usize, [f32; KNOTS])>,
+) -> Result<Option<ToneCurve>, ParseError> {
+    let curve = match (tone_density, tone_value) {
+        (None, None) => None,
+        (Some((line, _)), None) => {
+            return Err(ParseError::BadValue {
+                line,
+                key: "tone_density".to_owned(),
+                reason: "requires `tone_value` as well".to_owned(),
+            });
+        }
+        (None, Some((line, _))) => {
+            return Err(ParseError::BadValue {
+                line,
+                key: "tone_value".to_owned(),
+                reason: "requires `tone_density` as well".to_owned(),
+            });
+        }
+        (Some((density_line, flat)), Some((value_line, value))) => {
+            let density = std::array::from_fn(|channel| {
+                std::array::from_fn(|knot| flat[channel * KNOTS + knot])
+            });
+            let curve = ToneCurve::new(density, value).map_err(|error| {
+                let bad_value = matches!(
+                    error,
+                    ToneCurveError::NonFiniteValue { .. }
+                        | ToneCurveError::NonIncreasingValue { .. }
+                        | ToneCurveError::ValueOutOfRange { .. }
+                );
+                ParseError::BadValue {
+                    line: if bad_value { value_line } else { density_line },
+                    key: if bad_value {
+                        "tone_value"
+                    } else {
+                        "tone_density"
+                    }
+                    .to_owned(),
+                    reason: error.to_string(),
+                }
+            })?;
+            Some(curve)
+        }
+    };
+    Ok(curve)
 }
 
 /// Wraps a string in quotes, escaping embedded quotes and backslashes.
@@ -500,6 +577,59 @@ mod tests {
         let again = Profile::parse(&parsed.to_string()).expect("round trip");
         assert_eq!(again.settings.gamma, parsed.settings.gamma);
         assert_eq!(again.settings.pivot_density, parsed.settings.pivot_density);
+    }
+
+    #[test]
+    fn a_measured_tone_curve_round_trips() {
+        let mut original = sample();
+        original.settings.tone_curve = Some(
+            crate::pipeline::tone::ToneCurve::new(
+                [
+                    [0.0, 0.1, 0.25, 0.45, 0.7, 1.0],
+                    [0.05, 0.2, 0.4, 0.65, 0.95, 1.3],
+                    [0.1, 0.3, 0.55, 0.85, 1.2, 1.6],
+                ],
+                [0.02, 0.12, 0.35, 0.6, 0.82, 0.9],
+            )
+            .expect("valid curve"),
+        );
+
+        let text = original.to_string();
+        assert!(text.contains("tone_density ="));
+        assert!(text.contains("tone_value ="));
+        let parsed = Profile::parse(&text).expect("tone curve should round-trip");
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn half_a_tone_curve_is_rejected() {
+        let density = "tone_density = 0 0.1 0.25 0.45 0.7 1.0 \
+                       0.05 0.2 0.4 0.65 0.95 1.3 0.1 0.3 0.55 0.85 1.2 1.6\n";
+        let value = "tone_value = 0.02 0.12 0.35 0.6 0.82 0.9\n";
+        for extra in [density, value] {
+            let text = format!(
+                "version = 1\nfilm = \"x\"\ncamera = \"y\"\nmethod = fitted\nframes = 3\n\
+                 density_max = 1 2 3\n{extra}crosstalk = 1 0 0 0 1 0 0 0 1\n"
+            );
+            assert!(matches!(
+                Profile::parse(&text),
+                Err(ParseError::BadValue { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn non_increasing_tone_curve_density_is_a_bad_value() {
+        let text = "version = 1\nfilm = \"x\"\ncamera = \"y\"\nmethod = fitted\nframes = 3\n\
+                    density_max = 1 2 3\n\
+                    tone_density = 0 0.1 0.1 0.45 0.7 1.0 \
+                    0.05 0.2 0.4 0.65 0.95 1.3 0.1 0.3 0.55 0.85 1.2 1.6\n\
+                    tone_value = 0.02 0.12 0.35 0.6 0.82 0.9\n\
+                    crosstalk = 1 0 0 0 1 0 0 0 1\n";
+        assert!(matches!(
+            Profile::parse(text),
+            Err(ParseError::BadValue { .. })
+        ));
     }
 
     #[test]

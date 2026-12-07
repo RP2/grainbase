@@ -26,6 +26,7 @@ pub mod fit;
 pub mod meter;
 pub mod percentile;
 pub mod slide;
+pub mod tone;
 pub mod wedge;
 
 pub use film_base::FilmBase;
@@ -129,8 +130,8 @@ pub struct Settings {
     /// value. Default is three zeros: no black-point lift, straight inversion.
     pub density_floor: Option<[f32; 3]>,
 
-    /// The print curve's contrast exponent per channel, or `None` for a
-    /// straight line — which is the default render.
+    /// The analytic print curve's contrast exponent per channel, used when no
+    /// measured tone curve is present, or `None` for a straight line.
     ///
     /// The physical print does not map density to reflection linearly: the
     /// paper's characteristic curve has a toe and a shoulder, and the
@@ -142,8 +143,8 @@ pub struct Settings {
     /// exposure compensation — it changes shape, not placement.
     pub gamma: Option<[f32; 3]>,
 
-    /// The density a correctly-exposed gray measures at, per channel, for the
-    /// print curve's pivot anchor.
+    /// The analytic fallback's pivot density per channel, used when no measured
+    /// tone curve is present.
     ///
     /// Anchors the curve: the pivot density maps to the reference gray
     /// positive value, both pieces meeting there with continuous slope. Per
@@ -153,6 +154,13 @@ pub struct Settings {
     /// the stock's own values. `None` means no pivot: no curve was requested,
     /// which pairs with `gamma: None`.
     pub pivot_density: Option<[f32; 3]>,
+
+    /// Measured per-channel print curves through the neutral ramp.
+    ///
+    /// When present, this is the complete placement curve. The density floor
+    /// still shifts its input for per-frame metering; `density_max` is inert,
+    /// as are `gamma` and `pivot_density`.
+    pub tone_curve: Option<tone::ToneCurve>,
 
     /// Dye crosstalk correction, applied to density before it is scaled.
     ///
@@ -188,6 +196,7 @@ impl Default for Settings {
             density_floor: None,
             gamma: None,
             pivot_density: None,
+            tone_curve: None,
             crosstalk: IDENTITY,
             chroma_denoise: 2.5,
         }
@@ -228,10 +237,13 @@ pub(crate) fn curve_from_settings(
     }
 }
 
-/// Renders one channel's corrected density through the linear floor/ceiling
-/// map, then through the print curve when one was requested.
+/// Renders one channel's corrected density through a measured tone curve, or
+/// through the linear floor/ceiling map and analytic print curve as a fallback.
 ///
-/// The curve is a two-piece power map around the pivot: every piece is a
+/// A measured curve reads at `density - floor`, preserving the meter's density
+/// shift. Its fitted knots replace the ceiling, gamma, and pivot placement.
+///
+/// The analytic curve is a two-piece power map around the pivot: every piece is a
 /// gamma curve whose value and slope meet at the pivot, so a gray renders at
 /// the reference gray and the toe/shoulder bend around it per channel. The
 /// exponent is `gamma` itself, so a gamma ratio above 1 deepens shadows —
@@ -242,8 +254,13 @@ pub(crate) fn render(
     floor: f32,
     ceiling: f32,
     curve: Option<&([f32; 3], [f32; 3])>,
+    tone_curve: Option<&tone::ToneCurve>,
     channel: usize,
 ) -> f32 {
+    if let Some(curve) = tone_curve {
+        return curve.evaluate(channel, density - floor);
+    }
+
     let linear = ((density - floor) / ceiling).clamp(0.0, 1.0);
     let Some((pivot, gamma)) = curve else {
         return linear;
@@ -284,6 +301,18 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
     // base, so the floor is zero unless the operator fixes one.
     let floor = settings.density_floor.unwrap_or([0.0; 3]);
     let curve = curve_from_settings(settings, floor, density_max);
+    let place = |corrected: [f32; 3]| {
+        std::array::from_fn(|channel| {
+            render(
+                corrected[channel],
+                floor[channel],
+                density_max[channel],
+                curve.as_ref(),
+                settings.tone_curve.as_ref(),
+                channel,
+            )
+        })
+    };
 
     if std::env::var_os("GRAINBASE_STAGE_DUMP").is_some() {
         // Stage -1: the decoded linear input itself, before density.
@@ -323,11 +352,7 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
                         corrected[1].clamp(0.0, 1.0),
                         corrected[2].clamp(0.0, 1.0),
                     ],
-                    _ => [
-                        render(corrected[0], floor[0], density_max[0], curve.as_ref(), 0),
-                        render(corrected[1], floor[1], density_max[1], curve.as_ref(), 1),
-                        render(corrected[2], floor[2], density_max[2], curve.as_ref(), 2),
-                    ],
+                    _ => place(corrected),
                 };
                 out[index * 3..index * 3 + 3].copy_from_slice(&value);
             }
@@ -346,12 +371,7 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
             density_of(green, base.transmittance[1]),
             density_of(blue, base.transmittance[2]),
         ];
-        let corrected = mix(crosstalk, density);
-        [
-            render(corrected[0], floor[0], density_max[0], curve.as_ref(), 0),
-            render(corrected[1], floor[1], density_max[1], curve.as_ref(), 1),
-            render(corrected[2], floor[2], density_max[2], curve.as_ref(), 2),
-        ]
+        place(mix(crosstalk, density))
     })
 }
 
@@ -770,6 +790,80 @@ mod tests {
         // gray, and the film's densest content approaches white.
         assert_eq!(Settings::default().density_max, Some(default_density_max()));
         assert_eq!(Settings::default().density_floor, None);
+    }
+
+    #[test]
+    fn default_render_is_byte_identical_to_the_legacy_linear_path() {
+        let source = image(&[[0.7, 0.4, 0.2], [0.1, 0.9, 0.3]]);
+        let base = base([0.8, 0.5, 0.3]);
+        let settings = Settings::default();
+        assert_eq!(settings.tone_curve, None);
+
+        let result = invert(&source, &base, &settings);
+        let ceilings = default_density_max();
+        let (pixels, _remainder) = source.data.as_chunks::<3>();
+        let expected: Vec<f32> = pixels
+            .iter()
+            .flat_map(|pixel| {
+                [0, 1, 2].map(|channel| {
+                    (density_of(pixel[channel], base.transmittance[channel]) / ceilings[channel])
+                        .clamp(0.0, 1.0)
+                })
+            })
+            .collect();
+        assert_eq!(result.data, expected);
+    }
+
+    #[test]
+    fn a_measured_tone_curve_renders_every_neutral_knot() {
+        let density = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+        let tone = [0.03, 0.15, 0.35, 0.55, 0.75, 0.9];
+        let curve = tone::ToneCurve::new([density; 3], tone).expect("valid curve");
+        let source = image(&density.map(|density| [10f32.powf(-density); 3]));
+        let settings = Settings {
+            density_max: Some([0.01; 3]),
+            gamma: Some([2.0; 3]),
+            pivot_density: Some([0.1; 3]),
+            tone_curve: Some(curve),
+            ..settings()
+        };
+
+        let result = invert(&source, &base([1.0; 3]), &settings);
+        for (knot, expected) in tone.into_iter().enumerate() {
+            for channel in 0..3 {
+                assert_close(result.data[knot * 3 + channel], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_positive_floor_shifts_a_measured_tone_curve_darker() {
+        let density = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+        let tone = [0.03, 0.15, 0.35, 0.55, 0.75, 0.9];
+        let curve = tone::ToneCurve::new([density; 3], tone).expect("valid curve");
+        let source = image(&[[10f32.powf(-0.5); 3]]);
+        let unfloored = Settings {
+            tone_curve: Some(curve),
+            ..settings()
+        };
+        let floored = Settings {
+            density_floor: Some([0.2; 3]),
+            ..unfloored
+        };
+
+        let before = invert(&source, &base([1.0; 3]), &unfloored);
+        let after = invert(&source, &base([1.0; 3]), &floored);
+        for channel in 0..3 {
+            assert!(
+                after.data[channel] < before.data[channel],
+                "channel {channel} did not darken: {} -> {}",
+                before.data[channel],
+                after.data[channel]
+            );
+            // Density 0.5 lies strictly inside the 0.4..0.6 interval; the
+            // metered floor shifts its curve input to 0.3.
+            assert_close(after.data[channel], curve.evaluate(channel, 0.5 - 0.2));
+        }
     }
 
     #[test]
