@@ -147,6 +147,10 @@ pub fn decode(path: impl AsRef<Path>) -> Result<Scan, Error> {
 
     if std::env::var_os("GRAINBASE_TRACE").is_some() {
         eprintln!("trace: wb_coeffs {:?}", raw.wb_coeffs);
+        eprintln!(
+            "trace: blacklevel {:?} whitelevel {:?}",
+            raw.blacklevel, raw.whitelevel
+        );
     }
 
     let orientation = exif_orientation(path);

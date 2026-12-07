@@ -89,9 +89,24 @@ struct Cli {
     #[arg(long, value_name = "R,G,B", value_parser = parse_base_rgb)]
     density_floor: Option<[f32; 3]>,
 
-    /// Chroma denoise strength, the Gaussian's sigma in pixels. Zero disables.
+    /// The older placed-positive chroma denoise, in CIELAB a*/b* blur radius.
+    /// Superseded by --density-denoise; kept for comparison.
     #[arg(long)]
     chroma_denoise: Option<f32>,
+
+    /// Corrected-density denoise strength: 1.0 is the measured noise, 0
+    /// disables. Applied before the print placement. It is a luminance filter,
+    /// so it reduces film grain as well as sensor speckle.
+    #[arg(long)]
+    density_denoise: Option<f32>,
+
+    /// Blank light-table capture (no film) for the flat-field gain.
+    ///
+    /// Same lens, aperture, focus and table brightness as the scans. The gain is
+    /// a per-channel multiplication in linear light; it corrects the rig's
+    /// illumination field, not the film.
+    #[arg(long)]
+    flat: Option<PathBuf>,
 
     /// Per-channel analytic print-curve contrast `r,g,b`, overriding a profile's.
     /// Above 1 deepens shadows, below 1 lifts them. Must be passed together with
@@ -186,6 +201,11 @@ struct FitArgs {
     /// the 24 patch sample windows. Defaults to `<capture stem>-overlay.png`.
     #[arg(long)]
     overlay: bool,
+
+    /// Blank light-table capture for the flat-field gain. The profile is fitted
+    /// on the corrected light, so the conversion must use the same blank.
+    #[arg(long)]
+    flat: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -350,6 +370,7 @@ fn main() -> ExitCode {
                 settings.tone_curve
             },
             chroma_denoise: cli.chroma_denoise.unwrap_or(settings.chroma_denoise),
+            density_denoise: cli.density_denoise.unwrap_or(settings.density_denoise),
             ..settings
         }) {
             Ok(settings) => settings,
@@ -359,21 +380,24 @@ fn main() -> ExitCode {
             }
         };
 
+    let flips = Flips {
+        horizontal: cli.flip_h,
+        vertical: cli.flip_v,
+    };
+    let flat = cli.flat.as_deref().and_then(|path| load_flat(path, flips));
     let report = run(&Job {
         input,
         output,
         mode: cli.mode.into(),
         settings,
         crop: cli.crop,
-        flips: Flips {
-            horizontal: cli.flip_h,
-            vertical: cli.flip_v,
-        },
+        flips,
         base_sample: cli.base_sample,
         film_base: cli.film_base,
         overlay: cli.overlay,
         meter: cli.meter,
         slide_normalize: cli.normalize,
+        flat,
     });
 
     println!(
@@ -392,6 +416,21 @@ fn main() -> ExitCode {
         eprintln!("  {}: {reason}", path.display());
     }
     ExitCode::FAILURE
+}
+
+/// Decodes a blank capture and turns it into a flat-field gain.
+///
+/// The blank must be oriented like the scans: the gain is compared pixel for
+/// pixel with each frame. A blank that cannot be read is reported and ignored —
+/// the conversion still runs, just without the correction.
+fn load_flat(path: &Path, flips: Flips) -> Option<grainbase::pipeline::flat::FlatField> {
+    match decode::decode(path) {
+        Ok(scan) => grainbase::pipeline::flat::FlatField::from_blank(&scan.linear.flipped(flips)),
+        Err(err) => {
+            eprintln!("could not decode flat field {}: {err}", path.display());
+            None
+        }
+    }
 }
 
 /// Reads a lab-targets file: 24 lines of `R G B` sRGB byte values — the 18
@@ -447,6 +486,16 @@ fn run_fit(args: FitArgs) -> ExitCode {
         horizontal: args.flip_h,
         vertical: args.flip_v,
     });
+    // The same flat field the conversion will apply, so the fit is on the light
+    // the render will see.
+    let flips = Flips {
+        horizontal: args.flip_h,
+        vertical: args.flip_v,
+    };
+    let uncropped = match args.flat.as_deref().and_then(|path| load_flat(path, flips)) {
+        Some(field) => field.flatten(&uncropped),
+        None => uncropped,
+    };
 
     let frame = calibration_frame(&uncropped);
     let base = match calibration_base(&uncropped, &frame, args.film_base, args.base_sample) {

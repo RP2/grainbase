@@ -71,6 +71,62 @@ impl LinearImage {
         })
     }
 
+    /// Returns a copy whose long side is at most `max_long`.
+    ///
+    /// A whole-number box average: the smallest integer factor that brings the
+    /// long side under the limit, averaging each `factor × factor` block. A
+    /// remainder smaller than one block is dropped. A long side already within
+    /// the limit is left untouched, and a zero limit is ignored. This is the
+    /// delivery stage — at 2000 px the same noise measures 2.7× lower because
+    /// nine source pixels are averaged into one, which is what a screen shows
+    /// anyway.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the derived dimensions contradicted the sample count,
+    /// which cannot happen for whole-block averaging.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "the derived dimensions are the source's own, and a box average does not need more precision"
+    )]
+    #[must_use]
+    pub fn downscaled(&self, max_long: u32) -> Self {
+        let long = self.width.max(self.height);
+        if max_long == 0 || long <= max_long {
+            return self.clone();
+        }
+        let factor = long.div_ceil(max_long) as usize;
+        let source_width = self.width as usize;
+        let width = source_width / factor;
+        let height = self.height as usize / factor;
+        if width == 0 || height == 0 {
+            return self.clone();
+        }
+
+        let (pixels, _remainder) = self.data.as_chunks::<3>();
+        let mut data = Vec::with_capacity(width * height * 3);
+        let count = (factor * factor) as f64;
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = [0.0f64; 3];
+                for source_y in 0..factor {
+                    for source_x in 0..factor {
+                        let pixel =
+                            pixels[(y * factor + source_y) * source_width + x * factor + source_x];
+                        for (slot, value) in sum.iter_mut().zip(pixel.iter()) {
+                            *slot += f64::from(*value);
+                        }
+                    }
+                }
+                for value in sum {
+                    data.push((value / count) as f32);
+                }
+            }
+        }
+        LinearImage::new(width as u32, height as u32, data).expect("derived dimensions")
+    }
+
     /// Derives a new image by transforming each pixel.
     ///
     /// Dimensions and the sample-count invariant are preserved by construction,

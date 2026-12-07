@@ -16,7 +16,7 @@ use crate::geometry;
 pub use crate::image::Flips;
 use crate::image::LinearImage;
 use crate::overlay;
-use crate::pipeline::{self, FilmBase, Settings, film_base};
+use crate::pipeline::{self, FilmBase, Settings, film_base, flat};
 use crate::{decode, encode};
 
 pub use crate::pipeline::FilmMode;
@@ -106,6 +106,14 @@ pub struct Job {
     /// than inferring it from frame statistics. When set, it is authoritative
     /// and no detector runs.
     pub film_base: Option<[f32; 3]>,
+    /// A per-channel gain measured from a blank light-table capture.
+    ///
+    /// Optional: without it the conversion runs unchanged. With it, the gain is
+    /// applied in linear light before the base is measured, which removes the
+    /// rig's smooth illumination field — measured at about ±4% across this
+    /// rig's frame, and a four-fold reduction in the border's low-frequency
+    /// variation.
+    pub flat: Option<flat::FlatField>,
 }
 
 /// What happened to one frame.
@@ -291,6 +299,7 @@ fn convert_one(job: &Job, input: &Path, base: Option<&FilmBase>) -> Outcome {
         job.meter,
         job.mode,
         job.slide_normalize,
+        job.flat.as_ref(),
     ) {
         Ok(()) => Outcome::Converted(output),
         Err(err) => Outcome::Failed(input.to_path_buf(), err.to_string()),
@@ -357,12 +366,21 @@ pub fn convert_frame(
     meter: bool,
     mode: FilmMode,
     slide_normalize: bool,
+    flat: Option<&flat::FlatField>,
 ) -> Result<(), Error> {
     let scan = decode::decode(input)?;
 
     // Orient before anything is measured: the flips are the operator's
     // decision about which side of the film faced the lens.
     let uncropped = scan.linear.flipped(flips);
+
+    // The rig's illumination field, when a blank was supplied. It is applied
+    // before the base is measured, so the base and every density are read on the
+    // corrected light.
+    let uncropped = match flat {
+        Some(field) => field.flatten(&uncropped),
+        None => uncropped,
+    };
 
     // Find the frame once. Its punch bands and the film they bound are what the
     // base is measured from; its rectangle is what a crop would use, when the
@@ -754,6 +772,7 @@ mod tests {
             base_sample: None,
             film_base: None,
             slide_normalize: false,
+            flat: None,
         });
 
         assert!(report.outcomes.is_empty(), "got {:?}", report.outcomes);
@@ -788,6 +807,7 @@ mod tests {
             base_sample: None,
             film_base: None,
             slide_normalize: false,
+            flat: None,
         });
 
         assert_eq!(report.failures().len(), 1);
@@ -813,6 +833,7 @@ mod tests {
             base_sample: None,
             film_base: Some([0.8, 0.5, 0.3]),
             slide_normalize: false,
+            flat: None,
         };
 
         assert_eq!(

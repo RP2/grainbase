@@ -21,8 +21,10 @@
 
 pub mod bw;
 pub mod chart;
+pub mod denoise;
 pub mod film_base;
 pub mod fit;
+pub mod flat;
 pub mod meter;
 pub mod percentile;
 pub mod slide;
@@ -175,18 +177,21 @@ pub struct Settings {
     /// are the film itself, fitted by the maintainer's capture protocol.
     pub crosstalk: [[f32; 3]; 3],
 
-    /// Chroma denoise strength, in source-pixel blur radius.
-    ///
-    /// The density transform amplifies per-pixel transmittance noise in the
-    /// thin channels into large density swings, and the unmix decorrelates
-    /// the channels, so the render's chroma noise runs several times the
-    /// lab's (measured 2026-11-16: patch sample std 8-22 against the lab's
-    /// 2-4 at matched size). Denoising the chroma alone keeps the luma grain —
-    /// which measures comparable to the lab's — while removing the colored
-    /// speckle. Default 5: at a 24 MP scan that is the smoothing the lab's
-    /// own 4x-downscaled delivery applies to the same noise, and it brings
-    /// the measured chroma noise to parity.
+    /// Chroma denoise strength of the *placed* positive, in CIELAB a*/b*
+    /// blur radius. Superseded by [`Settings::density_denoise`]; retained for
+    /// measurement and comparison, and zero by default.
     pub chroma_denoise: f32,
+
+    /// Strength of the corrected-density denoise, applied before the print
+    /// placement. 1.0 is the measured noise; 0 disables it.
+    ///
+    /// The per-pixel noise of the corrected densities is common-mode (the
+    /// channels' noise is positively correlated), so this is a luminance filter:
+    /// a chroma-only filter measurably does nothing. It also touches film grain,
+    /// which shares its scale; that is accepted, because grain that cannot be
+    /// distinguished from visible speckle is not a look a renderer can protect.
+    /// See [`denoise`].
+    pub density_denoise: f32,
 }
 
 impl Default for Settings {
@@ -198,7 +203,8 @@ impl Default for Settings {
             pivot_density: None,
             tone_curve: None,
             crosstalk: IDENTITY,
-            chroma_denoise: 2.5,
+            chroma_denoise: 0.0,
+            density_denoise: 0.0,
         }
     }
 }
@@ -314,65 +320,86 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
         })
     };
 
-    if std::env::var_os("GRAINBASE_STAGE_DUMP").is_some() {
-        // Stage -1: the decoded linear input itself, before density.
-        let _ = std::fs::create_dir_all("/tmp/opencode/stages");
-        let mut input_copy = image.data.clone();
-        for value in &mut input_copy {
-            *value = value.clamp(0.0, 1.0);
-        }
-        let image = LinearImage::new(image.width, image.height, input_copy).expect("same dims");
-        if let Err(err) = crate::encode::encode(&image, "/tmp/opencode/stages/stage--1.png") {
-            eprintln!("stage dump failed: {err}");
+    let width = image.width as usize;
+    let height = image.height as usize;
+    let (pixels, _remainder) = image.data.as_chunks::<3>();
+
+    // Corrected densities as planes. The chroma denoise needs the neighbours,
+    // and the placement then reads a plane instead of redoing the transform.
+    let mut planes = [
+        vec![0.0f32; pixels.len()],
+        vec![0.0f32; pixels.len()],
+        vec![0.0f32; pixels.len()],
+    ];
+    for (index, pixel) in pixels.iter().enumerate() {
+        let density = [
+            density_of(pixel[0], base.transmittance[0]),
+            density_of(pixel[1], base.transmittance[1]),
+            density_of(pixel[2], base.transmittance[2]),
+        ];
+        let corrected = mix(crosstalk, density);
+        for channel in 0..3 {
+            planes[channel][index] = corrected[channel];
         }
     }
 
-    if std::env::var_os("GRAINBASE_STAGE_DUMP").is_some() {
-        let width = image.width as usize;
-        let height = image.height as usize;
-        let (pixels, _remainder) = image.data.as_chunks::<3>();
+    let dumping = std::env::var_os("GRAINBASE_STAGE_DUMP").is_some();
+    let before_denoise = if dumping { Some(planes.clone()) } else { None };
+
+    denoise::denoise_density(&mut planes, width, height, settings.density_denoise);
+
+    if dumping {
         let _ = std::fs::create_dir_all("/tmp/opencode/stages");
-        for stage in 0..3 {
-            let mut out = vec![0.0f32; width * height * 3];
-            for (index, pixel) in pixels.iter().enumerate() {
-                let density = [
-                    density_of(pixel[0], base.transmittance[0]),
-                    density_of(pixel[1], base.transmittance[1]),
-                    density_of(pixel[2], base.transmittance[2]),
-                ];
-                let corrected = mix(crosstalk, density);
-                let value = match stage {
-                    0 => [
-                        density[0].clamp(0.0, 1.0),
-                        density[1].clamp(0.0, 1.0),
-                        density[2].clamp(0.0, 1.0),
-                    ],
-                    1 => [
-                        corrected[0].clamp(0.0, 1.0),
-                        corrected[1].clamp(0.0, 1.0),
-                        corrected[2].clamp(0.0, 1.0),
-                    ],
-                    _ => place(corrected),
-                };
-                out[index * 3..index * 3 + 3].copy_from_slice(&value);
-            }
-            let image = LinearImage::new(image.width, image.height, out).expect("same dims");
+        let write = |stage: &str, data: Vec<f32>| {
+            let image = LinearImage::new(image.width, image.height, data).expect("same dims");
             if let Err(err) =
                 crate::encode::encode(&image, format!("/tmp/opencode/stages/stage-{stage}.png"))
             {
                 eprintln!("stage dump failed: {err}");
             }
+        };
+        let interleave = |planes: &[Vec<f32>; 3], map: &dyn Fn([f32; 3]) -> [f32; 3]| {
+            let mut data = vec![0.0f32; pixels.len() * 3];
+            for index in 0..pixels.len() {
+                let value = map([planes[0][index], planes[1][index], planes[2][index]]);
+                data[index * 3..index * 3 + 3].copy_from_slice(&value);
+            }
+            data
+        };
+        let clamp = |value: [f32; 3]| value.map(|channel| channel.clamp(0.0, 1.0));
+
+        // Stage -1: the decoded linear input itself, before density.
+        let mut input_copy = image.data.clone();
+        for value in &mut input_copy {
+            *value = value.clamp(0.0, 1.0);
         }
+        write("-1", input_copy);
+
+        // Stage 0: the measured density, before the crosstalk unmix.
+        let measured: [Vec<f32>; 3] = std::array::from_fn(|channel| {
+            pixels
+                .iter()
+                .map(|pixel| density_of(pixel[channel], base.transmittance[channel]))
+                .collect()
+        });
+        write("0", interleave(&measured, &clamp));
+
+        // Stage 1: corrected density after the chroma denoise (what is placed).
+        write("1", interleave(&planes, &clamp));
+        // Stage 3: corrected density before the denoise, for its measurement.
+        if let Some(before) = &before_denoise {
+            write("3", interleave(before, &clamp));
+        }
+        // Stage 2: the placed positive.
+        write("2", interleave(&planes, &|corrected| place(corrected)));
     }
 
-    image.map_rgb(|[red, green, blue]| {
-        let density = [
-            density_of(red, base.transmittance[0]),
-            density_of(green, base.transmittance[1]),
-            density_of(blue, base.transmittance[2]),
-        ];
-        place(mix(crosstalk, density))
-    })
+    let mut out = vec![0.0f32; pixels.len() * 3];
+    for index in 0..pixels.len() {
+        let placed = place([planes[0][index], planes[1][index], planes[2][index]]);
+        out[index * 3..index * 3 + 3].copy_from_slice(&placed);
+    }
+    LinearImage::new(image.width, image.height, out).expect("same dims")
 }
 
 /// Dispatches to the pipeline selected by [`FilmMode`].
@@ -671,10 +698,10 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             density_max: Some([DEFAULT_DENSITY_MAX; 3]),
-            // The placement tests assert exact placed values; chroma denoise
-            // is a smoothing pass the dispatcher adds around the inversion,
-            // tested separately.
+            // The placement tests assert exact placed values; denoise is a
+            // smoothing pass around the inversion, tested separately.
             chroma_denoise: 0.0,
+            density_denoise: 0.0,
             ..Settings::default()
         }
     }
@@ -796,7 +823,11 @@ mod tests {
     fn default_render_is_byte_identical_to_the_legacy_linear_path() {
         let source = image(&[[0.7, 0.4, 0.2], [0.1, 0.9, 0.3]]);
         let base = base([0.8, 0.5, 0.3]);
-        let settings = Settings::default();
+        // The denoise is a separate pass; this test is the bare transform.
+        let settings = Settings {
+            density_denoise: 0.0,
+            ..Settings::default()
+        };
         assert_eq!(settings.tone_curve, None);
 
         let result = invert(&source, &base, &settings);
