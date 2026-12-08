@@ -104,7 +104,8 @@ struct Cli {
     ///
     /// Same lens, aperture, focus and table brightness as the scans. The gain is
     /// a per-channel multiplication in linear light; it corrects the rig's
-    /// illumination field, not the film.
+    /// illumination field, not the film. Off by default: leaving it off keeps the
+    /// capture's own gentle vignette, applying it removes that field entirely.
     #[arg(long)]
     flat: Option<PathBuf>,
 

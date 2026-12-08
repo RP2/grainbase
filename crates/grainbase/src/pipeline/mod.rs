@@ -179,8 +179,10 @@ pub struct Settings {
     pub crosstalk: [[f32; 3]; 3],
 
     /// Chroma denoise strength of the *placed* positive, in CIELAB a*/b*
-    /// blur radius. Superseded by [`Settings::density_denoise`]; retained for
-    /// measurement and comparison, and zero by default.
+    /// blur radius. The delivered default is 5.0: the capture's chroma noise
+    /// runs above the reference's, and at delivery size 5.0 measured visibly
+    /// cleaner than the reference's 2.5 without touching L. Density denoise is
+    /// off; this is the only filter on colour.
     pub chroma_denoise: f32,
 
     /// Strength of the corrected-density denoise, applied before the print
@@ -227,7 +229,7 @@ impl Default for Settings {
             pivot_density: None,
             tone_curve: None,
             crosstalk: IDENTITY,
-            chroma_denoise: 2.5,
+            chroma_denoise: 5.0,
             density_denoise: 0.0,
             exposure: None,
             key_density: None,
@@ -867,7 +869,7 @@ mod tests {
             density_max: Some([DEFAULT_DENSITY_MAX; 3]),
             // The placement tests assert exact placed values; denoise is a
             // smoothing pass around the inversion, tested separately.
-            chroma_denoise: 2.5,
+            chroma_denoise: 5.0,
             density_denoise: 0.0,
             ..Settings::default()
         }
