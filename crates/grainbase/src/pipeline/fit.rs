@@ -396,6 +396,67 @@ fn fit_crosstalk_through_curve(
     Some(matrix)
 }
 
+/// How much of the fitted crosstalk survives the pull toward identity.
+///
+/// Measured on the maintainer's chart at delivery size (chart chromatic MAE,
+/// blue-patch sd(R-G)/sd(B-G) of the placed positive, all in 0..255):
+///
+/// | pull | chart | sd R-G | sd B-G |
+/// |---|---|---|---|
+/// | free fit | 14.8 | 40.3 | 31.5 |
+/// | 0.50 | 16.7 | 15.5 | 11.5 |
+/// | 0.35 | 17.2 | 9.5 | 9.2 |
+/// | 0.20 | 17.6 | 7.5 | 10.5 |
+///
+/// The free fit spends large off-diagonals on the chart's starved blue patch and
+/// pays for it in blue-channel noise (the cyan flecks). 0.35 keeps the chart
+/// within a couple of levels of the free fit while removing about three quarters
+/// of the chroma noise, and the eye at delivery size called it clean; below it
+/// the patch stops improving.
+const IDENTITY_BLEND: f32 = 0.35;
+
+/// Normalizes every crosstalk row to sum one.
+///
+/// The scale of a row is absorbed by that channel's placement curve, so it does
+/// not change a neutral ramp; it does change noise. A common-mode density
+/// fluctuation δ reaches output channel c as `δ · sum(row c)`, so an
+/// un-normalized row turns luminance noise into chroma — the fitted blue row
+/// sums to 1.41, a third more blue noise than red, which is the cyan speckle —
+/// and it shifts a uniform gray. Every row summing to one makes the unmix
+/// redistribute only colour differences, and a gray stays gray. This is
+/// `NegPy`'s rule (`docs/CROSSTALK.md`: `M / row_sums(M)`).
+#[must_use]
+fn row_normalized(matrix: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    matrix.map(|row| {
+        let sum = row[0] + row[1] + row[2];
+        if sum.is_finite() && sum.abs() > f32::MIN_POSITIVE {
+            row.map(|value| value / sum)
+        } else {
+            row
+        }
+    })
+}
+
+/// Blends the fitted crosstalk toward the identity, then row-normalizes.
+///
+/// The free fit will use large off-diagonals if they buy chart accuracy: the
+/// chart's blue patch is nearly opaque, so the fit is willing to mix 50% of red
+/// into blue. That is not physical dye crosstalk, and it multiplies the blue
+/// channel's noise (independent noise gain is the row's sum of squares), which
+/// is what puts cyan flecks on blue. The reference fit pulls the off-diagonals
+/// toward identity for exactly this reason and accepts the colour drift; the
+/// strength is a taste dial, not a measurement.
+#[must_use]
+fn pulled_toward_identity(matrix: [[f32; 3]; 3], strength: f32) -> [[f32; 3]; 3] {
+    let strength = strength.clamp(0.0, 1.0);
+    row_normalized(std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            let identity = if row == column { 1.0 } else { 0.0 };
+            identity * (1.0 - strength) + matrix[row][column] * strength
+        })
+    }))
+}
+
 /// Composes the full fit from all 24 chart cells.
 ///
 /// The chromatic rows fit the crosstalk matrix against their print targets.
@@ -418,7 +479,11 @@ pub fn fit_profile_with_cells(
         .zip(targets[..18].iter())
         .map(|(&density, &target)| (density, target))
         .collect();
-    let seed = fit_crosstalk_anchored(light, light_tone, &chromatic)?;
+    let strength = IDENTITY_BLEND;
+    let seed = pulled_toward_identity(
+        fit_crosstalk_anchored(light, light_tone, &chromatic)?,
+        strength,
+    );
     let anchors = fit_anchors(mix(seed, light), light_tone)?;
     let seed_curve =
         tone_curve_from_crosstalk(seed, cells, targets).map_err(tone_curve_fit_error)?;
@@ -437,11 +502,12 @@ pub fn fit_profile_with_cells(
             refined = false;
             break;
         };
-        crosstalk = next;
+        crosstalk = pulled_toward_identity(next, strength);
     }
 
     // A rank-deficient or non-finite refinement is numerical bad luck, not a
     // reason to reject the chart: retain the stable linear seed and its curve.
+    let crosstalk = pulled_toward_identity(crosstalk, strength);
     let (crosstalk, tone_curve) = if refined {
         match tone_curve_from_crosstalk(crosstalk, cells, targets) {
             Ok(curve) => (crosstalk, curve),
@@ -669,6 +735,21 @@ mod tests {
         let ceilings = settings.density_max.expect("fit retains ceilings");
         for ceiling in ceilings {
             close(ceiling, 2.0, "known ceiling");
+        }
+    }
+
+    #[test]
+    fn every_fitted_crosstalk_row_sums_to_one() {
+        // A row's scale is absorbed by the placement, but not by the noise: a
+        // common-mode fluctuation reaches channel c multiplied by that row's
+        // sum, so an un-normalized row turns luminance noise into chroma. The
+        // fit must emit rows that sum to one, as the reference does.
+        let (cells, targets) = synthetic_cells();
+        let settings = fit_profile_with_cells(&cells, &targets, [LIGHT_PRINT_TONE; 3])
+            .expect("synthetic chart fits");
+        for row in settings.crosstalk {
+            let sum: f32 = row.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "row {row:?} sums to {sum}");
         }
     }
 
