@@ -50,6 +50,30 @@ doc comment where it lives; the summary lives here.
   division already removed the aims' per-channel shape. Measured worse as ceilings
   on three of four fixtures, and as a meter target it refused three of four
   frames. Kept only as the reference a fitted profile is anchored to.
+- **Independent per-channel percentile bounds as a per-frame grade.** Measured
+  2026-12-07: each channel stretched by its own 5–95% textured-cell bounds tinted
+  the neutral ramp and, when the scene's blue range ran past the print's, crushed
+  the chart's blue (chart chromatic MAE 29 vs 17.5). The reference's shared luma
+  reach is what keeps a gray scale neutral; independent bounds are not.
+- **A normalized print without the chroma-gated dense reference.** Fitting and
+  rendering in per-frame normalized coordinates, with the dense end taken from a
+  per-channel percentile, still crushed blue: the frame's blue-absorbing shadows
+  set blue's dense reference (2.81 logD against a chart white of 1.43), so the
+  chart's blue white mapped to mid-grey. The same-pixel low-chroma dense set is
+  load-bearing, not an optimization; the port is in the library but not shipped.
+- **Row-normalizing the crosstalk without the identity pull.** Every row summing
+  to one removes the common-mode noise gain (row sum) but forces larger
+  off-diagonals, which raises the independent-noise gain (Σw²): the blue row's
+  Σw² went 1.23 → 1.40 and the visible cyan got no better. Row normalization and
+  a measured pull toward identity are one mechanism, not two.
+- **A per-channel toe from paper black to the measured black patch.** Fixed the
+  grey haze but made near-black noise a tint: red's black patch sits at the base
+  so red clamped while green and blue descended, and the blue-patch sd(R−G)
+  doubled (6.3 → 12.0). One shared luma toe is the correct form.
+- **Density (luminance) denoise as the colour-noise fix.** It filters film grain
+  along with sensor noise, and the colour is made upstream — at the unmix and the
+  per-channel print slopes. Delivered chroma denoise (Lab a*/b*, L untouched) is
+  the filter that matches the defect.
 - **Percentile auto-bounds** (RapidRAW-style): content-derived white points
   compensate for exposure, which grainbase rejects.
 - **Per-frame black point from the picture border.** Measured the unexposed

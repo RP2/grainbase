@@ -139,6 +139,15 @@ struct Cli {
     #[arg(long)]
     meter: bool,
 
+    /// Captures averaged per frame, in linear light, before converting.
+    ///
+    /// For a static capture on a copy stand with fixed exposure and white
+    /// balance: sensor shot noise falls by the square root of the count while
+    /// the film's own grain stays. Files are grouped in sorted order, so name
+    /// the captures of one frame together.
+    #[arg(long, default_value_t = 1, value_name = "FRAMES")]
+    stack: usize,
+
     /// Long side of the delivered positive, in pixels; `0` keeps the scan size.
     ///
     /// Delivery is a box average to the size a screen shows. The lab delivers
@@ -409,6 +418,7 @@ fn main() -> ExitCode {
         flat,
         autograde: false,
         max_dimension: cli.max_dimension,
+        stack: cli.stack.max(1),
     });
 
     println!(

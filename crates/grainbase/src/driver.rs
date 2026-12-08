@@ -135,6 +135,14 @@ pub struct Job {
     /// measured noise drops by 2.7×. A scan delivered at full size is a working
     /// file, not the finished positive.
     pub max_dimension: u32,
+    /// Captures averaged per frame, in linear light, before conversion.
+    ///
+    /// For a static capture (copy stand, fixed exposure and white balance):
+    /// sensor shot noise falls by the square root of the count while the film's
+    /// own grain stays, because the grain is fixed in the emulsion and the
+    /// sensor noise is fresh in every exposure. Files are grouped in sorted
+    /// order, so the captures of one frame must sort together. `1` disables it.
+    pub stack: usize,
 }
 
 /// What happened to one frame.
@@ -194,6 +202,11 @@ pub enum Error {
     Encode(encode::Error),
     /// The output directory could not be created.
     Io(io::Error),
+    /// The captures in one stack do not match.
+    ///
+    /// Averaging assumes the same geometry and orientation; a hand-held shot or
+    /// a mixed-orientation group would smear instead of denoise.
+    StackMismatch(String),
     /// The film base could not be measured from the scan.
     ///
     /// The punch bands are what a base measurement is built on: they mark where
@@ -210,6 +223,7 @@ impl fmt::Display for Error {
             Self::Decode(err) => write!(f, "{err}"),
             Self::Encode(err) => write!(f, "{err}"),
             Self::Io(err) => write!(f, "{err}"),
+            Self::StackMismatch(detail) => write!(f, "captures in a stack must match: {detail}"),
             Self::NoFilmBase => write!(
                 f,
                 "no film base could be measured: the scan shows no sprocket bands to measure \
@@ -226,7 +240,7 @@ impl std::error::Error for Error {
             Self::Decode(err) => Some(err),
             Self::Encode(err) => Some(err),
             Self::Io(err) => Some(err),
-            Self::NoFilmBase => None,
+            Self::NoFilmBase | Self::StackMismatch(_) => None,
         }
     }
 }
@@ -286,29 +300,48 @@ pub fn run(job: &Job) -> Report {
         RollCalibration::default()
     };
 
-    let outcomes = inputs
-        .par_iter()
-        .map(|input| convert_one(job, input, calibration.base.as_ref()))
-        .collect();
+    // Groups of `stack` consecutive files are one frame. A trailing group
+    // smaller than the count is still converted; the average is over what is
+    // there, and one missing capture is not worth failing a roll.
+    let stack = job.stack.max(1);
+    let groups: Vec<&[PathBuf]> = if stack > 1 {
+        inputs.chunks(stack).collect()
+    } else {
+        Vec::new()
+    };
+    let outcomes = if stack > 1 {
+        groups
+            .par_iter()
+            .map(|group| convert_one(job, group, calibration.base.as_ref()))
+            .collect()
+    } else {
+        inputs
+            .par_iter()
+            .map(|input| convert_one(job, std::slice::from_ref(input), calibration.base.as_ref()))
+            .collect()
+    };
 
     Report { outcomes }
 }
 
 /// Converts one frame, or reports why not.
-fn convert_one(job: &Job, input: &Path, base: Option<&FilmBase>) -> Outcome {
+fn convert_one(job: &Job, inputs: &[PathBuf], base: Option<&FilmBase>) -> Outcome {
+    let Some(input) = inputs.first() else {
+        return Outcome::Failed(PathBuf::new(), "empty stack".to_owned());
+    };
     let Some(output) = output_path_for(&job.input, &job.output, input) else {
         return Outcome::Failed(
-            input.to_path_buf(),
+            input.clone(),
             "input is not inside the job's input folder".to_owned(),
         );
     };
 
-    if is_up_to_date(input, &output) {
+    if is_up_to_date(inputs, &output) {
         return Outcome::Skipped(output);
     }
 
     match convert_frame(
-        input,
+        inputs,
         &output,
         &job.settings,
         base,
@@ -325,7 +358,7 @@ fn convert_one(job: &Job, input: &Path, base: Option<&FilmBase>) -> Outcome {
         job.max_dimension,
     ) {
         Ok(()) => Outcome::Converted(output),
-        Err(err) => Outcome::Failed(input.to_path_buf(), err.to_string()),
+        Err(err) => Outcome::Failed(input.clone(), err.to_string()),
     }
 }
 
@@ -377,7 +410,7 @@ fn cropped(image: &LinearImage, frame: &geometry::Frame) -> LinearImage {
               clarifying the call sites"
 )]
 pub fn convert_frame(
-    input: &Path,
+    inputs: &[PathBuf],
     output: &Path,
     settings: &Settings,
     base: Option<&FilmBase>,
@@ -393,7 +426,7 @@ pub fn convert_frame(
     autograde: bool,
     max_dimension: u32,
 ) -> Result<(), Error> {
-    let scan = decode::decode(input)?;
+    let scan = decode_stack(inputs, |path| decode::decode(path).map_err(Error::from))?;
 
     // Orient before anything is measured: the flips are the operator's
     // decision about which side of the film faced the lens.
@@ -751,17 +784,80 @@ fn output_path_for(input_root: &Path, output_root: &Path, file: &Path) -> Option
 /// A plain comparison rather than a recorded hash: an output at least as new as
 /// its input is treated as current. Content-hash sidecars would survive a move
 /// that changes timestamps, and are the refinement to make here.
-fn is_up_to_date(input: &Path, output: &Path) -> bool {
-    let (Ok(input_meta), Ok(output_meta)) = (input.metadata(), output.metadata()) else {
+fn is_up_to_date(inputs: &[PathBuf], output: &Path) -> bool {
+    let Ok(output_meta) = output.metadata() else {
         return false;
     };
     if output_meta.len() == 0 {
         return false;
     }
-    let (Ok(input_time), Ok(output_time)) = (input_meta.modified(), output_meta.modified()) else {
+    let Ok(output_time) = output_meta.modified() else {
         return false;
     };
-    output_time >= input_time
+    // The output is current only when it is at least as new as every capture
+    // that feeds it.
+    inputs.iter().all(|input| {
+        input
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|input_time| output_time >= input_time)
+    })
+}
+
+/// Decodes the captures of one frame and averages them in linear light.
+///
+/// The decoder is a parameter so the average can be tested without files:
+/// production passes [`decode::decode`]. Every capture must have the same
+/// dimensions and orientation; a mismatch is an error rather than a silent
+/// smear.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the average of linear samples is stored as f32, the image's own precision"
+)]
+fn decode_stack<F>(inputs: &[PathBuf], mut decode: F) -> Result<decode::Scan, Error>
+where
+    F: FnMut(&Path) -> Result<decode::Scan, Error>,
+{
+    let (first, rest) = inputs
+        .split_first()
+        .ok_or_else(|| Error::StackMismatch("empty stack".to_owned()))?;
+    let scan = decode(first)?;
+    if rest.is_empty() {
+        return Ok(scan);
+    }
+    let (width, height) = (scan.linear.width, scan.linear.height);
+    let mut sums: Vec<f64> = scan
+        .linear
+        .data
+        .iter()
+        .map(|value| f64::from(*value))
+        .collect();
+    let mut count = 1u32;
+    for path in rest {
+        let other = decode(path)?;
+        if other.linear.width != width
+            || other.linear.height != height
+            || other.meta.orientation != scan.meta.orientation
+        {
+            return Err(Error::StackMismatch(format!(
+                "{} does not match {}",
+                path.display(),
+                first.display()
+            )));
+        }
+        for (sum, value) in sums.iter_mut().zip(&other.linear.data) {
+            *sum += f64::from(*value);
+        }
+        count += 1;
+    }
+    let divisor = f64::from(count);
+    let data: Vec<f32> = sums.iter().map(|sum| (sum / divisor) as f32).collect();
+    let linear = LinearImage::new(width, height, data)
+        .map_err(|err| Error::StackMismatch(err.to_string()))?;
+    Ok(decode::Scan {
+        linear,
+        meta: scan.meta,
+    })
 }
 
 /// Whether a path looks like a camera RAW we can decode.
@@ -843,7 +939,10 @@ mod tests {
         let input = dir.join("a.arw");
         fs::write(&input, b"x").expect("write input");
 
-        assert!(!is_up_to_date(&input, &dir.join("a.png")));
+        assert!(!is_up_to_date(
+            std::slice::from_ref(&input),
+            &dir.join("a.png")
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -856,7 +955,7 @@ mod tests {
         fs::write(&output, b"").expect("write output");
 
         assert!(
-            !is_up_to_date(&input, &output),
+            !is_up_to_date(std::slice::from_ref(&input), &output),
             "a truncated output is not a result"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -870,7 +969,7 @@ mod tests {
         fs::write(&input, b"x").expect("write input");
         fs::write(&output, b"result").expect("write output");
 
-        assert!(is_up_to_date(&input, &output));
+        assert!(is_up_to_date(std::slice::from_ref(&input), &output));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -894,6 +993,7 @@ mod tests {
             flat: None,
             autograde: false,
             max_dimension: 0,
+            stack: 1,
         });
 
         assert!(report.outcomes.is_empty(), "got {:?}", report.outcomes);
@@ -931,6 +1031,7 @@ mod tests {
             flat: None,
             autograde: false,
             max_dimension: 0,
+            stack: 1,
         });
 
         assert_eq!(report.failures().len(), 1);
@@ -959,6 +1060,7 @@ mod tests {
             flat: None,
             autograde: false,
             max_dimension: 0,
+            stack: 1,
         };
 
         let calibration = roll_calibration(&job, &inputs);
@@ -966,6 +1068,69 @@ mod tests {
             calibration.base, None,
             "a manual base must not be overridden by the pool"
         );
+    }
+
+    #[test]
+    fn a_stack_averages_its_captures_in_linear_light() {
+        let meta = decode::ScanMeta {
+            make: "test".to_owned(),
+            model: "test".to_owned(),
+            orientation: Some(1),
+        };
+        let frame = |value: f32| decode::Scan {
+            linear: LinearImage::new(1, 1, vec![value; 3]).expect("well-formed"),
+            meta: meta.clone(),
+        };
+        let mut scans = vec![frame(0.2), frame(0.4)];
+        let paths = [PathBuf::from("a.arw"), PathBuf::from("b.arw")];
+        let scan = decode_stack(&paths, |_| Ok(scans.remove(0))).expect("averages");
+        assert!(
+            (scan.linear.data[0] - 0.3).abs() < 1e-6,
+            "got {:?}",
+            scan.linear.data
+        );
+    }
+
+    #[test]
+    fn a_stack_of_mismatched_captures_is_refused() {
+        let meta = decode::ScanMeta {
+            make: "test".to_owned(),
+            model: "test".to_owned(),
+            orientation: Some(1),
+        };
+        let mut scans = vec![
+            decode::Scan {
+                linear: LinearImage::new(1, 1, vec![0.5; 3]).expect("well-formed"),
+                meta: meta.clone(),
+            },
+            decode::Scan {
+                linear: LinearImage::new(2, 1, vec![0.5; 6]).expect("well-formed"),
+                meta,
+            },
+        ];
+        let paths = [PathBuf::from("a.arw"), PathBuf::from("b.arw")];
+        assert!(matches!(
+            decode_stack(&paths, |_| Ok(scans.remove(0))),
+            Err(Error::StackMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn a_stack_is_current_only_when_the_output_is_newer_than_every_capture() {
+        let dir = temp_dir("stack-fresh");
+        let first = dir.join("a.arw");
+        let second = dir.join("b.arw");
+        let output = dir.join("a.png");
+        fs::write(&first, b"x").expect("write");
+        fs::write(&second, b"x").expect("write");
+        fs::write(&output, b"result").expect("write output");
+        assert!(is_up_to_date(&[first.clone(), second.clone()], &output));
+
+        // A newer capture than the output is not converted yet.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::write(&second, b"y").expect("rewrite");
+        assert!(!is_up_to_date(&[first, second], &output));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
