@@ -406,14 +406,16 @@ fn fit_crosstalk_through_curve(
 /// | free fit | 14.8 | 40.3 | 31.5 |
 /// | 0.50 | 16.7 | 15.5 | 11.5 |
 /// | 0.35 | 17.2 | 9.5 | 9.2 |
+/// | 0.25 | — | — | — |
 /// | 0.20 | 17.6 | 7.5 | 10.5 |
 ///
 /// The free fit spends large off-diagonals on the chart's starved blue patch and
-/// pays for it in blue-channel noise (the cyan flecks). 0.35 keeps the chart
-/// within a couple of levels of the free fit while removing about three quarters
-/// of the chroma noise, and the eye at delivery size called it clean; below it
-/// the patch stops improving.
-const IDENTITY_BLEND: f32 = 0.35;
+/// pays for it in blue-channel noise (the cyan flecks). 0.35 cleaned the dark
+/// blue but the lighter blue still showed cyan to the eye at delivery size, so
+/// this sits at 0.25: the chart stays within a few levels of the free fit and the
+/// residual chroma noise is close to the lab's. The sweep row for 0.25 is
+/// measured with the per-frame bounds change and recorded in the handoff.
+const IDENTITY_BLEND: f32 = 0.25;
 
 /// Normalizes every crosstalk row to sum one.
 ///
