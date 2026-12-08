@@ -420,11 +420,15 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
     let placement = settings
         .grade
         .map(|grade| Placement::new(grade, settings, density_max));
+    // A print exposure is a gain on the finished print light, not a shift on the
+    // density axis: applied before the curve it would push shadows into the toe
+    // and lift the black. Positive logD darkens.
+    let gain = 10f32.powf(-settings.exposure.unwrap_or(0.0));
     let place = |corrected: [f32; 3]| {
         std::array::from_fn(|channel| {
             // The planes already had the floor subtracted before the unmix.
             let density = corrected[channel];
-            match placement {
+            let tone = match placement {
                 Some(placement) => {
                     placement.place(channel, density, settings, density_max, curve.as_ref())
                 }
@@ -436,7 +440,8 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
                     settings.tone_curve.as_ref(),
                     channel,
                 ),
-            }
+            };
+            (tone * gain).clamp(0.0, 1.0)
         })
     };
 
@@ -456,13 +461,6 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
     // a profile fitted in the same normalized space, which is not shippable
     // until the dense-end reference is chroma-gated (see the handoff).
     let normalize = settings.grade.filter(|_| settings.tone_curve.is_some());
-    // A print exposure shifts the frame's density; it is measured per frame and
-    // never applied to the normalized (experimental) position path.
-    let exposure = if normalize.is_some() {
-        0.0
-    } else {
-        settings.exposure.unwrap_or(0.0)
-    };
     for (index, pixel) in pixels.iter().enumerate() {
         let density = [
             density_of(pixel[0], base.transmittance[0]),
@@ -475,7 +473,7 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
         });
         let corrected = mix(crosstalk, positions);
         for channel in 0..3 {
-            planes[channel][index] = corrected[channel] - exposure;
+            planes[channel][index] = corrected[channel];
         }
     }
 
@@ -958,17 +956,20 @@ mod tests {
     }
 
     #[test]
-    fn a_print_exposure_darkens_the_frame() {
-        // Density 1.0 through a ceiling of 2.0 renders 0.5; an exposure of 0.2
-        // logD moves it to (1.0 - 0.2) / 2.0.
-        let source = image(&[[0.1, 0.1, 0.1]]);
+    fn a_print_exposure_is_a_gain_on_the_print_light() {
+        // Density 1.0 through a ceiling of 2.0 renders 0.5. An exposure of 0.2
+        // logD multiplies the *print* by 10^-0.2 = 0.631, so the black level is
+        // not lifted and shadows keep their separation.
+        let source = image(&[[0.1, 0.1, 0.1], [1.0, 1.0, 1.0]]);
         let settings = Settings {
             density_max: Some([2.0; 3]),
             exposure: Some(0.2),
             ..settings()
         };
         let result = invert(&source, &base([1.0, 1.0, 1.0]), &settings);
-        assert_close(result.data[0], 0.4);
+        assert_close(result.data[0], 0.5 * 10f32.powf(-0.2));
+        // The film base is the print's black and stays black.
+        assert_close(result.data[3], 0.0);
     }
 
     #[test]
