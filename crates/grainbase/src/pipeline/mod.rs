@@ -486,9 +486,31 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
         dump_stages(image, base, &planes, before_denoise.as_ref(), &place);
     }
 
+    // One shared toe from paper black to the measured black patch. The first
+    // knot is the black *patch*, not paper black: the film base is black, so
+    // content between the base and the black patch must descend to 0. A shared
+    // luma toe keeps the three channels together; a per-channel toe would let
+    // near-black noise become a tint.
+    let toe = settings.tone_curve.and_then(|curve| {
+        let black = [
+            curve.density()[0][0],
+            curve.density()[1][0],
+            curve.density()[2][0],
+        ];
+        let luma = 0.2126 * black[0] + 0.7152 * black[1] + 0.0722 * black[2];
+        (luma > 1e-5).then_some(luma)
+    });
     let mut out = vec![0.0f32; pixels.len() * 3];
     for index in 0..pixels.len() {
-        let placed = place([planes[0][index], planes[1][index], planes[2][index]]);
+        let mut placed = place([planes[0][index], planes[1][index], planes[2][index]]);
+        if let Some(toe) = toe {
+            let luma =
+                0.2126 * planes[0][index] + 0.7152 * planes[1][index] + 0.0722 * planes[2][index];
+            let factor = (luma / toe).clamp(0.0, 1.0);
+            for value in &mut placed {
+                *value *= factor;
+            }
+        }
         out[index * 3..index * 3 + 3].copy_from_slice(&placed);
     }
     LinearImage::new(image.width, image.height, out).expect("same dims")
@@ -953,6 +975,30 @@ mod tests {
         };
         let result = invert(&source, &base([1.0, 1.0, 1.0]), &settings);
         assert!(result.data.iter().all(|channel| channel.is_finite()));
+    }
+
+    #[test]
+    fn the_shared_toe_keeps_shadows_neutral_and_black_at_the_base() {
+        // Black patch at density 0.1, tone 0.09. A shadow at half the black
+        // patch's density renders half that tone on every channel (neutral),
+        // and the film base is paper black, not the black patch's tone.
+        let curve = tone::ToneCurve::new(
+            [[0.1, 0.2, 0.4, 0.6, 0.8, 1.0]; 3],
+            [0.09, 0.2, 0.4, 0.6, 0.8, 0.92],
+        )
+        .expect("valid curve");
+        let settings = Settings {
+            tone_curve: Some(curve),
+            ..settings()
+        };
+        let half = 10f32.powf(-0.05);
+        let source = image(&[[1.0, 1.0, 1.0], [half, half, half]]);
+        let result = invert(&source, &base([1.0, 1.0, 1.0]), &settings);
+
+        for channel in 0..3 {
+            assert_close(result.data[channel], 0.0);
+            assert_close(result.data[3 + channel], 0.045);
+        }
     }
 
     #[test]

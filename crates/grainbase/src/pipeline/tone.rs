@@ -148,19 +148,7 @@ impl ToneCurve {
     pub fn evaluate(&self, channel: usize, density: f32) -> f32 {
         let knots = &self.density[channel];
         if density <= knots[0] {
-            // The first knot is the measured *black patch*, not paper black: the
-            // film base is black, so content between the base (density 0) and the
-            // black patch takes a toe down to 0. Without it the black floor is the
-            // black patch's tone, which reads as a grey haze over the shadows.
-            let toe = knots[0];
-            if toe <= 1e-5 {
-                // The black patch sits at the base: it *is* paper black.
-                return self.value[0];
-            }
-            if density <= 0.0 {
-                return 0.0;
-            }
-            return self.value[0] * (density / toe).clamp(0.0, 1.0);
+            return self.value[0];
         }
 
         let last = KNOTS - 1;
@@ -362,20 +350,11 @@ mod tests {
     }
 
     #[test]
-    fn the_toe_runs_from_paper_black_to_the_measured_black_patch() {
-        // A curve whose black patch sits above the base: paper black is 0, and
-        // the black patch's tone is reached at the first knot.
-        let curve = ToneCurve::new(
-            [[0.05, 0.15, 0.3, 0.5, 0.8, 1.2]; 3],
-            [0.02, 0.12, 0.35, 0.6, 0.82, 0.9],
-        )
-        .expect("valid curve");
+    fn toe_holds_the_measured_black() {
+        let curve = curve();
         for channel in 0..3 {
-            assert_eq!(curve.evaluate(channel, -10.0), 0.0);
-            assert_eq!(curve.evaluate(channel, 0.0), 0.0);
-            assert_eq!(curve.evaluate(channel, 0.05), 0.02);
-            let inside = curve.evaluate(channel, 0.025);
-            assert!(inside > 0.0 && inside < 0.02, "toe value {inside}");
+            assert_eq!(curve.evaluate(channel, -10.0), tones()[0]);
+            assert_eq!(curve.evaluate(channel, densities()[channel][0]), tones()[0]);
         }
     }
 
