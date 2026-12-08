@@ -29,7 +29,7 @@
 
 use crate::image::LinearImage;
 
-use super::{FilmBase, MAX_DENSITY};
+use super::{FilmBase, MAX_DENSITY, mix};
 
 /// Kodak's published LAD aims for a **camera** color negative: the Status-M
 /// densities above base of a correctly exposed 16% `Munsell` N4.5 patch, in
@@ -271,6 +271,38 @@ fn density_of(value: f32, base: f32) -> f32 {
     let base = base.max(f32::MIN_POSITIVE);
     let transmittance = (value / base).clamp(0.0, 1.0);
     (-transmittance.log10()).min(MAX_DENSITY)
+}
+
+/// The frame's median luma density over the region, from block means.
+///
+/// The level an automatic print reads: a robust middle of the picture, on the
+/// same corrected-density axis the print curve uses. Per frame by construction;
+/// nothing outside the frame is involved. Rec. 709 luma weights.
+#[must_use]
+pub fn level(
+    image: &LinearImage,
+    base: &FilmBase,
+    rect: [f32; 4],
+    crosstalk: [[f32; 3]; 3],
+) -> Option<f32> {
+    let blocks = blocks(image, base, rect);
+    if blocks.len() < MIN_BLOCKS {
+        return None;
+    }
+    let mut luma: Vec<f32> = blocks
+        .iter()
+        .map(|block| {
+            let corrected = mix(crosstalk, block.density);
+            0.2126 * corrected[0] + 0.7152 * corrected[1] + 0.0722 * corrected[2]
+        })
+        .collect();
+    luma.sort_unstable_by(f32::total_cmp);
+    let middle = luma.len() / 2;
+    Some(if luma.len().is_multiple_of(2) {
+        f32::midpoint(luma[middle - 1], luma[middle])
+    } else {
+        luma[middle]
+    })
 }
 
 /// The mean of `values` with the extreme [`TRIM`] dropped from each end.

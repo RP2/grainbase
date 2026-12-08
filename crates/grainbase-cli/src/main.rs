@@ -466,6 +466,28 @@ fn read_targets(path: &Path) -> Result<[[f32; 3]; 24], String> {
     Ok(values)
 }
 
+/// Writes the calibration key: the chart frame's own median luma density.
+///
+/// Every frame is later placed against this key, per frame; the key itself is a
+/// profile constant of the film and rig.
+fn set_calibration_key(
+    profile: &mut Profile,
+    image: &grainbase::LinearImage,
+    base: &FilmBase,
+    frame: &geometry::Frame,
+) {
+    let region = frame.sample_region().exposure_region(image, base);
+    if let Some(key) = grainbase::pipeline::meter::level(
+        image,
+        base,
+        region.rect_fractions(image),
+        profile.settings.crosstalk,
+    ) {
+        println!("calibration key density {key:.4}");
+        profile.settings.key_density = Some(key);
+    }
+}
+
 /// Fits a profile from a chart capture and writes it to disk.
 #[expect(
     clippy::cast_precision_loss,
@@ -568,7 +590,7 @@ fn run_fit(args: FitArgs) -> ExitCode {
             std::process::exit(1);
         })
     });
-    let profile = match grainbase::pipeline::chart::fit_capture_with_targets(
+    let mut profile = match grainbase::pipeline::chart::fit_capture_with_targets(
         &measurements,
         &args.film,
         &args.camera,
@@ -580,6 +602,8 @@ fn run_fit(args: FitArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    set_calibration_key(&mut profile, &uncropped, &base, &frame);
 
     let output = match write_profile(&profile, args.out, &args.capture) {
         Ok(output) => output,

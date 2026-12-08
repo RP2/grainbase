@@ -194,6 +194,20 @@ pub struct Settings {
     /// See [`denoise`].
     pub density_denoise: f32,
 
+    /// Per-frame print exposure, in log10 density units; positive darkens.
+    ///
+    /// The driver derives it from this frame's own median density against
+    /// [`Settings::key_density`], bounded. Never pooled: a frame's exposure
+    /// belongs to the frame.
+    pub exposure: Option<f32>,
+
+    /// The calibration frame's median luma density: the exposure reference.
+    ///
+    /// `fit` writes it from the chart frame, so every frame of a roll is placed
+    /// relative to the same key while the correction itself is measured per
+    /// frame. `None` disables per-frame exposure.
+    pub key_density: Option<f32>,
+
     /// Per-frame automatic grade: the frame's own textured-cell density bounds
     /// stretched onto the print's density span, with the roll's level anchor.
     ///
@@ -215,6 +229,8 @@ impl Default for Settings {
             crosstalk: IDENTITY,
             chroma_denoise: 2.5,
             density_denoise: 0.0,
+            exposure: None,
+            key_density: None,
             grade: None,
         }
     }
@@ -440,6 +456,13 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
     // a profile fitted in the same normalized space, which is not shippable
     // until the dense-end reference is chroma-gated (see the handoff).
     let normalize = settings.grade.filter(|_| settings.tone_curve.is_some());
+    // A print exposure shifts the frame's density; it is measured per frame and
+    // never applied to the normalized (experimental) position path.
+    let exposure = if normalize.is_some() {
+        0.0
+    } else {
+        settings.exposure.unwrap_or(0.0)
+    };
     for (index, pixel) in pixels.iter().enumerate() {
         let density = [
             density_of(pixel[0], base.transmittance[0]),
@@ -452,7 +475,7 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
         });
         let corrected = mix(crosstalk, positions);
         for channel in 0..3 {
-            planes[channel][index] = corrected[channel];
+            planes[channel][index] = corrected[channel] - exposure;
         }
     }
 
@@ -462,49 +485,7 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
     denoise::denoise_density(&mut planes, width, height, settings.density_denoise);
 
     if dumping {
-        let _ = std::fs::create_dir_all("/tmp/opencode/stages");
-        let write = |stage: &str, data: Vec<f32>| {
-            let image = LinearImage::new(image.width, image.height, data).expect("same dims");
-            if let Err(err) =
-                crate::encode::encode(&image, format!("/tmp/opencode/stages/stage-{stage}.png"))
-            {
-                eprintln!("stage dump failed: {err}");
-            }
-        };
-        let interleave = |planes: &[Vec<f32>; 3], map: &dyn Fn([f32; 3]) -> [f32; 3]| {
-            let mut data = vec![0.0f32; pixels.len() * 3];
-            for index in 0..pixels.len() {
-                let value = map([planes[0][index], planes[1][index], planes[2][index]]);
-                data[index * 3..index * 3 + 3].copy_from_slice(&value);
-            }
-            data
-        };
-        let clamp = |value: [f32; 3]| value.map(|channel| channel.clamp(0.0, 1.0));
-
-        // Stage -1: the decoded linear input itself, before density.
-        let mut input_copy = image.data.clone();
-        for value in &mut input_copy {
-            *value = value.clamp(0.0, 1.0);
-        }
-        write("-1", input_copy);
-
-        // Stage 0: the measured density, before the crosstalk unmix.
-        let measured: [Vec<f32>; 3] = std::array::from_fn(|channel| {
-            pixels
-                .iter()
-                .map(|pixel| density_of(pixel[channel], base.transmittance[channel]))
-                .collect()
-        });
-        write("0", interleave(&measured, &clamp));
-
-        // Stage 1: corrected density after the chroma denoise (what is placed).
-        write("1", interleave(&planes, &clamp));
-        // Stage 3: corrected density before the denoise, for its measurement.
-        if let Some(before) = &before_denoise {
-            write("3", interleave(before, &clamp));
-        }
-        // Stage 2: the placed positive.
-        write("2", interleave(&planes, &|corrected| place(corrected)));
+        dump_stages(image, base, &planes, before_denoise.as_ref(), &place);
     }
 
     let mut out = vec![0.0f32; pixels.len() * 3];
@@ -513,6 +494,59 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
         out[index * 3..index * 3 + 3].copy_from_slice(&placed);
     }
     LinearImage::new(image.width, image.height, out).expect("same dims")
+}
+
+/// Writes the diagnostic stage images, when the environment asks for them.
+///
+/// Debug surface only: stages -1 (decoded), 0 (measured density), 1 (corrected
+/// after denoise), 3 (before denoise) and 2 (placed positive), as display-encoded
+/// PNGs. The caller decides whether it runs; this owns the dump's arithmetic so
+/// the conversion core stays readable.
+fn dump_stages(
+    image: &LinearImage,
+    base: &FilmBase,
+    planes: &[Vec<f32>; 3],
+    before_denoise: Option<&[Vec<f32>; 3]>,
+    place: &dyn Fn([f32; 3]) -> [f32; 3],
+) {
+    let (pixels, _remainder) = image.data.as_chunks::<3>();
+    let _ = std::fs::create_dir_all("/tmp/opencode/stages");
+    let write = |stage: &str, data: Vec<f32>| {
+        let dump = LinearImage::new(image.width, image.height, data).expect("same dims");
+        if let Err(err) =
+            crate::encode::encode(&dump, format!("/tmp/opencode/stages/stage-{stage}.png"))
+        {
+            eprintln!("stage dump failed: {err}");
+        }
+    };
+    let interleave = |source: &[Vec<f32>; 3], map: &dyn Fn([f32; 3]) -> [f32; 3]| {
+        let mut data = vec![0.0f32; pixels.len() * 3];
+        for index in 0..pixels.len() {
+            let value = map([source[0][index], source[1][index], source[2][index]]);
+            data[index * 3..index * 3 + 3].copy_from_slice(&value);
+        }
+        data
+    };
+    let clamp = |value: [f32; 3]| value.map(|channel| channel.clamp(0.0, 1.0));
+
+    let mut input_copy = image.data.clone();
+    for value in &mut input_copy {
+        *value = value.clamp(0.0, 1.0);
+    }
+    write("-1", input_copy);
+
+    let measured: [Vec<f32>; 3] = std::array::from_fn(|channel| {
+        pixels
+            .iter()
+            .map(|pixel| density_of(pixel[channel], base.transmittance[channel]))
+            .collect()
+    });
+    write("0", interleave(&measured, &clamp));
+    write("1", interleave(planes, &clamp));
+    if let Some(before) = before_denoise {
+        write("3", interleave(before, &clamp));
+    }
+    write("2", interleave(planes, &|corrected| place(corrected)));
 }
 
 /// Dispatches to the pipeline selected by [`FilmMode`].
@@ -921,6 +955,20 @@ mod tests {
         };
         let result = invert(&source, &base([1.0, 1.0, 1.0]), &settings);
         assert!(result.data.iter().all(|channel| channel.is_finite()));
+    }
+
+    #[test]
+    fn a_print_exposure_darkens_the_frame() {
+        // Density 1.0 through a ceiling of 2.0 renders 0.5; an exposure of 0.2
+        // logD moves it to (1.0 - 0.2) / 2.0.
+        let source = image(&[[0.1, 0.1, 0.1]]);
+        let settings = Settings {
+            density_max: Some([2.0; 3]),
+            exposure: Some(0.2),
+            ..settings()
+        };
+        let result = invert(&source, &base([1.0, 1.0, 1.0]), &settings);
+        assert_close(result.data[0], 0.4);
     }
 
     #[test]

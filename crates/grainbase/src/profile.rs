@@ -224,6 +224,9 @@ impl fmt::Display for Profile {
         writeln!(f, "density_max = {:.6} {:.6} {:.6}", max[0], max[1], max[2])?;
         // Optional keys stay optional on both sides: an older profile parses
         // as well as a newer one.
+        if let Some(key) = self.settings.key_density {
+            writeln!(f, "key_density = {key:.6}")?;
+        }
         if let Some([red, green, blue]) = self.settings.density_floor {
             writeln!(f, "density_floor = {red:.6} {green:.6} {blue:.6}")?;
         }
@@ -281,6 +284,7 @@ impl Profile {
         let mut frames = None;
         let mut family = None;
         let mut density_max = None;
+        let mut key_density = None;
         let mut density_floor = None;
         let mut gamma = None;
         let mut pivot_density = None;
@@ -312,6 +316,9 @@ impl Profile {
                 "family" => family = Some(parse_family(line, key, value)?),
                 "density_max" => density_max = Some(parse_floats::<3>(line, key, value)?),
                 "density_floor" => density_floor = Some(parse_floats::<3>(line, key, value)?),
+                "key_density" => {
+                    key_density = Some(parse_floats::<1>(line, key, value)?[0]);
+                }
                 "gamma" => gamma = Some(parse_floats::<3>(line, key, value)?),
                 "pivot_density" => pivot_density = Some(parse_floats::<3>(line, key, value)?),
                 "tone_density" => {
@@ -360,6 +367,7 @@ impl Profile {
                 pivot_density,
                 tone_curve,
                 crosstalk: crosstalk.ok_or(ParseError::MissingKey { key: "crosstalk" })?,
+                key_density,
                 ..Settings::default()
             },
         })
@@ -510,6 +518,7 @@ mod tests {
                 gamma: None,
                 pivot_density: None,
                 crosstalk: [[1.0, 0.05, 0.02], [0.03, 1.0, 0.04], [0.01, 0.02, 1.0]],
+                key_density: Some(0.3123),
                 ..Settings::default()
             },
         }
