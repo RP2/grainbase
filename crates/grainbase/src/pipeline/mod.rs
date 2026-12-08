@@ -315,12 +315,12 @@ struct Placement {
 
 impl Placement {
     fn new(grade: grade::Grade, settings: &Settings, density_max: [f32; 3]) -> Self {
-        if let Some(curve) = settings.tone_curve
-            && let Some(normalized) = curve.normalized_curve()
-        {
+        if let Some(curve) = settings.tone_curve {
+            // The profile is fitted in the chart frame's normalized coordinates,
+            // so its knots are already positions: read them as stored.
             return Self {
                 grade,
-                normalized: Some(normalized),
+                normalized: Some(curve),
                 target: None,
                 anchor: std::array::from_fn(|channel| grade.normalized_anchor(channel)),
             };

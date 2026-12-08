@@ -181,35 +181,6 @@ impl ToneCurve {
             .clamp(0.0, 1.0)
     }
 
-    /// Returns the same print in per-frame-normalized coordinates.
-    ///
-    /// The neutral ramp's knots are not evenly spaced in density, and each
-    /// channel's spacing differs; averaging each knot's normalized position
-    /// across the channels gives one shared grid. Evaluating a frame at its own
-    /// normalized position on this shared curve is what gives every channel the
-    /// same slope through the print, so a common-mode density fluctuation stays
-    /// luminance instead of becoming colour. The chart's own knots land within a
-    /// few normalized points of the shared grid, so its tones move by less than
-    /// a level.
-    #[must_use]
-    pub fn normalized_curve(&self) -> Option<Self> {
-        let mut knots = [0.0f32; KNOTS];
-        for (knot, slot) in knots.iter_mut().enumerate() {
-            let mut sum = 0.0f32;
-            for channel in 0..3 {
-                let span = self.density[channel][KNOTS - 1] - self.density[channel][0];
-                if span <= f32::MIN_POSITIVE {
-                    return None;
-                }
-                sum += (self.density[channel][knot] - self.density[channel][0]) / span;
-            }
-            *slot = sum / 3.0;
-        }
-        knots[0] = 0.0;
-        knots[KNOTS - 1] = 1.0;
-        Self::new([knots; 3], self.value).ok()
-    }
-
     /// Returns the corrected density that renders at `tone` for one channel.
     ///
     /// Bisection searches the measured knots and two density units of shoulder.

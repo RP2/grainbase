@@ -57,7 +57,7 @@ pub const MAX_ANCHOR_SHIFT: f32 = 0.12;
 /// Densest the analysis will read, in log10 units.
 ///
 /// The film's printable window is about three decades (the reference's
-/// TRANSFER_DENSITY_RANGE). Beyond it there is no detail, only black, and a
+/// `TRANSFER_DENSITY_RANGE`). Beyond it there is no detail, only black, and a
 /// structural dark region reaching the safety clamp would otherwise set the
 /// window's dense end and compress everything else.
 const PRINTABLE_DENSITY: f32 = 3.0;
@@ -222,7 +222,22 @@ fn window(
         Some((floors, ceils))
     };
     let (luma_floors, luma_ceils) = bounds(LUMA_CLIP)?;
-    let (colour_floors, colour_ceils) = bounds(COLOR_CLIP)?;
+    let (mut colour_floors, colour_ceils) = bounds(COLOR_CLIP)?;
+    // The dense reference is the low-chroma part of the luma-extreme band, not a
+    // per-channel percentile: a chromatic shadow must not set the print's white.
+    match dense_refs(&samples, luma_floors, luma_ceils, colour_ceils, COLOR_CLIP) {
+        Some(refs) => {
+            if std::env::var_os("GRAINBASE_TRACE").is_some() {
+                eprintln!("trace: chroma-gated dense refs {refs:?} (percentile {colour_floors:?})");
+            }
+            colour_floors = refs;
+        }
+        None => {
+            if std::env::var_os("GRAINBASE_TRACE").is_some() {
+                eprintln!("trace: chroma-gated dense refs refused; percentile {colour_floors:?}");
+            }
+        }
+    }
 
     let spans: [f32; 3] =
         std::array::from_fn(|channel| colour_floors[channel] - colour_ceils[channel]);
@@ -340,9 +355,13 @@ fn median(values: &mut [f32]) -> f32 {
     if values.is_empty() {
         return 0.0;
     }
+    values.sort_unstable_by(f32::total_cmp);
     let middle = values.len() / 2;
-    let (_, &mut value, _) = values.select_nth_unstable_by(middle, f32::total_cmp);
-    value
+    if values.len().is_multiple_of(2) {
+        f32::midpoint(values[middle - 1], values[middle])
+    } else {
+        values[middle]
+    }
 }
 
 /// The level of the frame's textured cells: the midpoint of their window.
@@ -405,6 +424,160 @@ fn luma_noise(image: &LinearImage) -> f32 {
         }
     }
     denoise::estimate_sigma(&luma, sampled_width)
+}
+
+// The dense-end reference, ported behaviorally from the reference
+// implementation (NegPy `negpy_core::bounds::same_pixel_color_floor_refs`;
+// math and behavior only, own code).
+//
+// Why it exists: a per-channel percentile at the dense end cannot tell a
+// neutral shadow from a blue-absorbing one. On a frame with both a chart and
+// scene foliage, the scene's blue shadows set blue's dense reference, and the
+// print then maps the chart's blue white to mid-grey. The reference takes the
+// dense reference from the lowest-chroma subset of the luma-extreme band, where
+// "chroma" is each channel's offset from the thin reference over its own span,
+// refined once from the selected band's median offsets.
+
+/// Width of the luma band at the dense end, in percentiles of the luma window.
+const DENSE_BAND_WIDTH: f32 = 4.0;
+
+/// Fraction of the band kept as lowest-chroma, first and second pass.
+const DENSE_CHROMA_QUANTILE: f32 = 0.30;
+
+/// Largest median chroma the first pass may have (loose: the second pass
+/// self-normalizes a homogeneous colored cluster to zero).
+const DENSE_FIRST_CAP: f32 = 0.55;
+
+/// Largest median chroma the second pass may have.
+const DENSE_CHROMA_CAP: f32 = 0.29;
+
+/// Fewest band samples for the refs to be a measurement.
+const DENSE_MIN_PIXELS: usize = 64;
+
+/// Rec. 709 luma weights.
+const LUMA_WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+/// Root-mean-square chroma of one offset triplet.
+fn rms_chroma([red, green, blue]: [f32; 3]) -> f32 {
+    (((red - green) * (red - green)
+        + (green - blue) * (green - blue)
+        + (red - blue) * (red - blue))
+        / 3.0)
+        .sqrt()
+}
+
+/// Dense-end references in log-transmittance space, from the same-pixel low-chroma set.
+///
+/// `samples` holds the analysis grid's per-channel densities; `luma_floors` and
+/// `luma_ceils` are the luma pass's bounds in log transmittance; `base` is the
+/// colour pass's thin end. Returns `None` when the band has too few samples or
+/// is too chromatic, and the caller then keeps its percentile reference.
+#[must_use]
+fn dense_refs(
+    samples: &[Vec<f32>; 3],
+    luma_floors: [f32; 3],
+    luma_ceils: [f32; 3],
+    base: [f32; 3],
+    color_clip: f32,
+) -> Option<[f32; 3]> {
+    let count = samples[0].len();
+    if count < DENSE_MIN_PIXELS {
+        return None;
+    }
+    let denom: [f32; 3] = std::array::from_fn(|channel| {
+        let span = luma_ceils[channel] - luma_floors[channel];
+        if span.abs() < f32::MIN_POSITIVE {
+            if span >= 0.0 { 1e-6 } else { -1e-6 }
+        } else {
+            span
+        }
+    });
+
+    // Luma in the luma window's own coordinates: 0 at the dense end.
+    let mut luma = Vec::with_capacity(count);
+    for ((&red, &green), &blue) in samples[0].iter().zip(&samples[1]).zip(&samples[2]) {
+        let position =
+            |value: f32, channel: usize| (-value - luma_floors[channel]) / denom[channel];
+        luma.push(
+            LUMA_WEIGHTS[0] * position(red, 0)
+                + LUMA_WEIGHTS[1] * position(green, 1)
+                + LUMA_WEIGHTS[2] * position(blue, 2),
+        );
+    }
+
+    let clip = 1e-5f32.max((50.0 - DENSE_BAND_WIDTH).min(color_clip));
+    let mut sorted = luma.clone();
+    let low = percentile::value_at(&mut sorted, clip)?;
+    let high = percentile::value_at(&mut sorted, clip + DENSE_BAND_WIDTH)?;
+    let band: Vec<usize> = (0..count)
+        .filter(|&index| luma[index] >= low && luma[index] <= high)
+        .collect();
+    if band.len() < DENSE_MIN_PIXELS {
+        return None;
+    }
+
+    // Offsets from the thin reference, in log transmittance.
+    let offset = |index: usize| -> [f32; 3] {
+        std::array::from_fn(|channel| -samples[channel][index] - base[channel])
+    };
+    let select = |gamma: [f32; 3]| -> Option<(Vec<usize>, f32)> {
+        let gamma = gamma.map(|value| {
+            if value.abs() < f32::MIN_POSITIVE {
+                1e-6
+            } else {
+                value
+            }
+        });
+        let chroma: Vec<f32> = band
+            .iter()
+            .map(|&index| {
+                rms_chroma(std::array::from_fn(|channel| {
+                    offset(index)[channel] / gamma[channel]
+                }))
+            })
+            .collect();
+        let mut sorted = chroma.clone();
+        let threshold = percentile::value_at(&mut sorted, DENSE_CHROMA_QUANTILE * 100.0)?;
+        let mut selected = Vec::new();
+        let mut picked = Vec::new();
+        for (slot, &index) in band.iter().enumerate() {
+            if chroma[slot] <= threshold {
+                selected.push(index);
+                picked.push(chroma[slot]);
+            }
+        }
+        if selected.len() < DENSE_MIN_PIXELS {
+            return None;
+        }
+        Some((selected, median(&mut picked)))
+    };
+    let columns = |rows: &[usize]| -> [f32; 3] {
+        std::array::from_fn(|channel| {
+            let mut values: Vec<f32> = rows.iter().map(|&index| offset(index)[channel]).collect();
+            median(&mut values)
+        })
+    };
+
+    let spans: [f32; 3] = std::array::from_fn(|channel| luma_floors[channel] - base[channel]);
+    let (first, first_chroma) = select(spans)?;
+    if first_chroma > DENSE_FIRST_CAP {
+        return None;
+    }
+    let provisional = columns(&first);
+    if provisional
+        .iter()
+        .any(|value| value.abs() < f32::MIN_POSITIVE)
+    {
+        return None;
+    }
+    let (second, second_chroma) = select(provisional)?;
+    if second_chroma > DENSE_CHROMA_CAP {
+        return None;
+    }
+    let offsets = columns(&second);
+    Some(std::array::from_fn(|channel| {
+        base[channel] + offsets[channel]
+    }))
 }
 
 #[cfg(test)]
