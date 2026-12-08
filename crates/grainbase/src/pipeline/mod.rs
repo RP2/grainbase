@@ -25,6 +25,7 @@ pub mod denoise;
 pub mod film_base;
 pub mod fit;
 pub mod flat;
+pub mod grade;
 pub mod meter;
 pub mod percentile;
 pub mod slide;
@@ -192,6 +193,15 @@ pub struct Settings {
     /// distinguished from visible speckle is not a look a renderer can protect.
     /// See [`denoise`].
     pub density_denoise: f32,
+
+    /// Per-frame automatic grade: the frame's own textured-cell density bounds
+    /// stretched onto the print's density span, with the roll's level anchor.
+    ///
+    /// Never serialized or fitted. It is a per-frame operand the driver
+    /// composes from the frame itself, exactly as the meter's correction is
+    /// written into [`Settings::density_floor`]; a profile carries the print,
+    /// not the frame. `None` renders the frame ungraded.
+    pub grade: Option<grade::Grade>,
 }
 
 impl Default for Settings {
@@ -203,8 +213,9 @@ impl Default for Settings {
             pivot_density: None,
             tone_curve: None,
             crosstalk: IDENTITY,
-            chroma_denoise: 0.0,
+            chroma_denoise: 2.5,
             density_denoise: 0.0,
+            grade: None,
         }
     }
 }
@@ -282,6 +293,87 @@ pub(crate) fn render(
     }
 }
 
+/// The per-frame grade's placement: where the frame's density span lands on the
+/// print, and the level the anchor moves it by.
+///
+/// The target is the print's own density span — the measured curve's knot range
+/// when there is one, the ceiling otherwise — so the frame's measured range lands
+/// where the chart's range did. Both arrays are per channel and are computed once
+/// per frame, not per pixel.
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    grade: grade::Grade,
+    /// The shared normalized print, when a measured curve is present: every
+    /// channel reads the same tone-versus-position curve, which is what gives
+    /// them equal slopes.
+    normalized: Option<tone::ToneCurve>,
+    /// The absolute density span, for a print with no measured curve (or one
+    /// whose normalization is degenerate).
+    target: Option<[[f32; 2]; 3]>,
+    anchor: [f32; 3],
+}
+
+impl Placement {
+    fn new(grade: grade::Grade, settings: &Settings, density_max: [f32; 3]) -> Self {
+        if let Some(curve) = settings.tone_curve
+            && let Some(normalized) = curve.normalized_curve()
+        {
+            return Self {
+                grade,
+                normalized: Some(normalized),
+                target: None,
+                anchor: std::array::from_fn(|channel| grade.normalized_anchor(channel)),
+            };
+        }
+        let target: [[f32; 2]; 3] = std::array::from_fn(|channel| {
+            settings
+                .tone_curve
+                .map_or([0.0, density_max[channel]], |curve| {
+                    [
+                        curve.density()[channel][0],
+                        curve.density()[channel][tone::KNOTS - 1],
+                    ]
+                })
+        });
+        let anchor = std::array::from_fn(|channel| {
+            grade.anchor(channel) * grade.scale(channel, target[channel])
+        });
+        Self {
+            grade,
+            normalized: None,
+            target: Some(target),
+            anchor,
+        }
+    }
+
+    fn place(
+        &self,
+        channel: usize,
+        density: f32,
+        settings: &Settings,
+        density_max: [f32; 3],
+        analytic: Option<&([f32; 3], [f32; 3])>,
+    ) -> f32 {
+        if let Some(normalized) = &self.normalized {
+            // The planes are already normalized positions when a measured curve
+            // is present; only the anchor moves them.
+            return normalized.evaluate(channel, density - self.anchor[channel]);
+        }
+        let target = self.target.expect("a placement has a span")[channel];
+        let density = self
+            .grade
+            .apply(channel, density, target, self.anchor[channel]);
+        render(
+            density,
+            0.0,
+            density_max[channel],
+            analytic,
+            settings.tone_curve.as_ref(),
+            channel,
+        )
+    }
+}
+
 /// Neutralizes the film base and inverts a negative into a positive.
 ///
 /// Each channel is divided by the base, converted to optical density, corrected
@@ -307,16 +399,28 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
     // base, so the floor is zero unless the operator fixes one.
     let floor = settings.density_floor.unwrap_or([0.0; 3]);
     let curve = curve_from_settings(settings, floor, density_max);
+    // The grade's input is the print curve's input, so the floor is subtracted
+    // here and the placement then runs with a zero floor.
+    let placement = settings
+        .grade
+        .map(|grade| Placement::new(grade, settings, density_max));
     let place = |corrected: [f32; 3]| {
         std::array::from_fn(|channel| {
-            render(
-                corrected[channel],
-                floor[channel],
-                density_max[channel],
-                curve.as_ref(),
-                settings.tone_curve.as_ref(),
-                channel,
-            )
+            // The planes already had the floor subtracted before the unmix.
+            let density = corrected[channel];
+            match placement {
+                Some(placement) => {
+                    placement.place(channel, density, settings, density_max, curve.as_ref())
+                }
+                None => render(
+                    density,
+                    0.0,
+                    density_max[channel],
+                    curve.as_ref(),
+                    settings.tone_curve.as_ref(),
+                    channel,
+                ),
+            }
         })
     };
 
@@ -331,13 +435,22 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
         vec![0.0f32; pixels.len()],
         vec![0.0f32; pixels.len()],
     ];
+    // With a measured print curve and a grade, the planes are the frame's
+    // *normalized* positions, not densities. This path is experimental: it needs
+    // a profile fitted in the same normalized space, which is not shippable
+    // until the dense-end reference is chroma-gated (see the handoff).
+    let normalize = settings.grade.filter(|_| settings.tone_curve.is_some());
     for (index, pixel) in pixels.iter().enumerate() {
         let density = [
             density_of(pixel[0], base.transmittance[0]),
             density_of(pixel[1], base.transmittance[1]),
             density_of(pixel[2], base.transmittance[2]),
         ];
-        let corrected = mix(crosstalk, density);
+        let positions: [f32; 3] = std::array::from_fn(|channel| match normalize {
+            Some(grade) => grade.normalized_position(channel, density[channel] - floor[channel]),
+            None => density[channel] - floor[channel],
+        });
+        let corrected = mix(crosstalk, positions);
         for channel in 0..3 {
             planes[channel][index] = corrected[channel];
         }
@@ -700,7 +813,7 @@ mod tests {
             density_max: Some([DEFAULT_DENSITY_MAX; 3]),
             // The placement tests assert exact placed values; denoise is a
             // smoothing pass around the inversion, tested separately.
-            chroma_denoise: 0.0,
+            chroma_denoise: 2.5,
             density_denoise: 0.0,
             ..Settings::default()
         }

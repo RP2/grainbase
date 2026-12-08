@@ -138,6 +138,24 @@ struct Cli {
     #[arg(long)]
     meter: bool,
 
+    /// Enable the per-frame automatic grade.
+    ///
+    /// Off by default. Each frame's luma-tied density window is stretched onto
+    /// the print's span with a bounded, roll-pooled level anchor. Measured on
+    /// the maintainer's fixtures, the normalized window crushes blue because the
+    /// print is fitted in absolute density, not in normalized space; enabling it
+    /// needs a print defined in normalized space first. Keep it for experiments.
+    #[arg(long)]
+    autograde: bool,
+
+    /// Long side of the delivered positive, in pixels; `0` keeps the scan size.
+    ///
+    /// Delivery is a box average to the size a screen shows. The lab delivers
+    /// 1545 px and the measured noise falls 2.7× at 2000 px; the full scan stays
+    /// the working file.
+    #[arg(long, default_value_t = 2000, value_name = "PIXELS")]
+    max_dimension: u32,
+
     /// Normalize a slide scan by its clear film base.
     ///
     /// Only applies to slide mode. Off by default: the scan is the positive.
@@ -398,6 +416,8 @@ fn main() -> ExitCode {
         meter: cli.meter,
         slide_normalize: cli.normalize,
         flat,
+        autograde: cli.autograde,
+        max_dimension: cli.max_dimension,
     });
 
     println!(

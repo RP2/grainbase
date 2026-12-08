@@ -354,6 +354,41 @@ mod tests {
         assert_eq!(reds(&twice), reds(&image));
     }
 
+    /// A 4x2 image whose red channel runs 1..=8 row-major, so a block average
+    /// has a hand-checkable value.
+    fn wide() -> LinearImage {
+        let data = (1..=8u16)
+            .flat_map(|value| [f32::from(value), 0.0, 0.0])
+            .collect();
+        LinearImage::new(4, 2, data).expect("well-formed")
+    }
+
+    #[test]
+    fn downscale_averages_whole_blocks() {
+        // Factor two: the long side falls 4 -> 2, each output pixel is the mean
+        // of a 2x2 block. Blocks are [1,2,5,6] and [3,4,7,8].
+        let scaled = wide().downscaled(2);
+        assert_eq!((scaled.width, scaled.height), (2, 1));
+        assert_eq!(reds(&scaled), [3.5, 5.5]);
+    }
+
+    #[test]
+    fn downscale_keeps_an_image_that_already_fits() {
+        let image = wide();
+        let kept = image.downscaled(4);
+        assert_eq!((kept.width, kept.height), (4, 2));
+        assert_eq!(reds(&kept), reds(&image));
+        assert_eq!(reds(&image.downscaled(0)), reds(&image));
+    }
+
+    #[test]
+    fn downscale_never_returns_an_empty_image() {
+        let tiny = LinearImage::new(2, 2, vec![0.5; 12]).expect("well-formed");
+        let scaled = tiny.downscaled(1);
+        assert_eq!((scaled.width, scaled.height), (1, 1));
+        assert_eq!(scaled.data.len(), 3);
+    }
+
     #[test]
     fn a_zero_width_image_can_be_flipped() {
         // chunks_exact(0) panics, so the degenerate case needs an explicit guard.
