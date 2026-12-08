@@ -173,20 +173,6 @@ pub(crate) fn neutral_row_densities() -> [f32; COLS] {
     })
 }
 
-/// Linear-light sRGB targets for the 18 chromatic patches.
-#[must_use]
-/// The published chromatic targets for the 18 chromatic patches, linearized.
-#[cfg(test)]
-fn chromatic_targets() -> [[f32; 3]; 18] {
-    let mut out = [[0.0f32; 3]; 18];
-    for (i, patch) in PATCHES_SRGB[..18].iter().enumerate() {
-        for (channel, value) in patch.iter().enumerate() {
-            out[i][channel] = srgb_eotf(*value);
-        }
-    }
-    out
-}
-
 /// The published chart targets, all 24 patches, linearized.
 ///
 /// The CIELAB-adjacent encoding the fitter consumes: sRGB bytes through the
@@ -1347,11 +1333,11 @@ pub fn fit_capture_with_targets(
     let targets = lab_targets.get_or_insert_with(published_targets);
 
     // The print tone the light neutral lands on: the published encoding's
-    // 90% in the published mode, the lab's own white (neutralized to its
-    // channel mean) in the lab mode.
+    // 90% in the published mode, the lab's own already-linear white
+    // (neutralized to its channel mean) in the lab mode.
     let light_tone = if patch_srgb.is_some() {
         let white = targets[18].iter().sum::<f32>() / 3.0;
-        [srgb_eotf(white); 3]
+        [white; 3]
     } else {
         [fit::LIGHT_PRINT_TONE; 3]
     };
@@ -1380,11 +1366,38 @@ mod tests {
         );
     }
 
+    /// Synthetic lab targets whose chromatic tones do not fall below the black knot.
+    fn synthetic_patch_srgb() -> [[f32; 3]; CELLS] {
+        let mut targets = PATCHES_SRGB;
+        let black = targets[23][0];
+        for patch in &mut targets[..18] {
+            for value in patch {
+                *value = value.max(black);
+            }
+        }
+        targets
+    }
+
+    /// Linearized synthetic lab targets with the neutral cast removed.
+    fn synthetic_linear_targets() -> [[f32; 3]; CELLS] {
+        let source = synthetic_patch_srgb();
+        let mut targets = [[0.0; 3]; CELLS];
+        for (output, input) in targets.iter_mut().zip(&source) {
+            for (value, input) in output.iter_mut().zip(input) {
+                *value = srgb_eotf(*input);
+            }
+        }
+        for neutral in &mut targets[18..24] {
+            let mean = neutral.iter().sum::<f32>() / 3.0;
+            *neutral = [mean; 3];
+        }
+        targets
+    }
+
     /// Generates a synthetic negative of a ``ColorChecker`` Classic.
     ///
     /// `settings` supplies the ground-truth floor, ceiling, and crosstalk used
-    /// to derive patch densities. The black and white neutrals are generated
-    /// from the fitter's dark/light print tones so the anchors recover exactly.
+    /// to derive patch densities from the neutralized synthetic lab targets.
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -1410,19 +1423,14 @@ mod tests {
         // measured densities.
         let inv = invert_matrix(settings.crosstalk);
 
-        let targets = chromatic_targets();
+        let targets = synthetic_linear_targets();
         let mut patch_densities = [[0.0f32; 3]; CELLS];
         for i in 0..18 {
             patch_densities[i] = density_from_target(targets[i], floor, range, inv);
         }
-        patch_densities[18] = density_from_target([fit::LIGHT_PRINT_TONE; 3], floor, range, inv);
-        patch_densities[23] = density_from_target([fit::DARK_PRINT_TONE; 3], floor, range, inv);
-        // Other neutrals are not used by the fit, but give them plausible
-        // densities so the orientation check sees a clear white/black.
-        patch_densities[19] = density_from_target([0.75f32; 3], floor, range, inv);
-        patch_densities[20] = density_from_target([0.55f32; 3], floor, range, inv);
-        patch_densities[21] = density_from_target([0.35f32; 3], floor, range, inv);
-        patch_densities[22] = density_from_target([0.20f32; 3], floor, range, inv);
+        for (index, target) in targets.iter().enumerate().skip(18) {
+            patch_densities[index] = density_from_target(*target, floor, range, inv);
+        }
 
         let base_transmittance = [0.8f32, 0.6f32, 0.4f32];
         let base = FilmBase {
@@ -1525,17 +1533,14 @@ mod tests {
         ];
         let inv = invert_matrix(settings.crosstalk);
 
-        let targets = chromatic_targets();
+        let targets = synthetic_linear_targets();
         let mut patch_densities = [[0.0f32; 3]; CELLS];
         for i in 0..18 {
             patch_densities[i] = density_from_target(targets[i], floor, range, inv);
         }
-        patch_densities[18] = density_from_target([fit::LIGHT_PRINT_TONE; 3], floor, range, inv);
-        patch_densities[23] = density_from_target([fit::DARK_PRINT_TONE; 3], floor, range, inv);
-        patch_densities[19] = density_from_target([0.75f32; 3], floor, range, inv);
-        patch_densities[20] = density_from_target([0.55f32; 3], floor, range, inv);
-        patch_densities[21] = density_from_target([0.35f32; 3], floor, range, inv);
-        patch_densities[22] = density_from_target([0.20f32; 3], floor, range, inv);
+        for (index, target) in targets.iter().enumerate().skip(18) {
+            patch_densities[index] = density_from_target(*target, floor, range, inv);
+        }
 
         let base_transmittance = [0.8f32, 0.6f32, 0.4f32];
         let base = FilmBase {
@@ -1763,7 +1768,9 @@ mod tests {
         };
         let (image, base) = synthetic_checker(&settings);
         let measurements = measure(&image, &base).expect("checker should be found");
-        let profile = fit_capture(&measurements, "test", "test").expect("fit should succeed");
+        let lab_targets = synthetic_patch_srgb();
+        let profile = fit_capture_with_targets(&measurements, "test", "test", Some(&lab_targets))
+            .expect("fit should succeed");
 
         let fitted_floor = profile.settings.density_floor.expect("fit emits floor");
         let fitted_ceiling = profile.settings.density_max.expect("fit emits ceiling");
@@ -1774,6 +1781,26 @@ mod tests {
         for (row, expected_row) in IDENTITY.iter().enumerate() {
             for (col, expected) in expected_row.iter().enumerate() {
                 close(profile.settings.crosstalk[row][col], *expected, "crosstalk");
+            }
+        }
+
+        let data = measurements
+            .cells
+            .iter()
+            .flat_map(|cell| {
+                [0, 1, 2].map(|channel| base.transmittance[channel] * 10f32.powf(-cell[channel]))
+            })
+            .collect();
+        let measured = LinearImage::new(24, 1, data).expect("measured chart image");
+        let rendered = crate::pipeline::invert(&measured, &base, &profile.settings);
+        let expected = synthetic_linear_targets();
+        for (row, target) in expected.iter().enumerate().skip(18) {
+            for (channel, expected) in target.iter().enumerate() {
+                close(
+                    rendered.data[row * 3 + channel],
+                    *expected,
+                    &format!("rendered neutral cell {row}, channel {channel}"),
+                );
             }
         }
     }

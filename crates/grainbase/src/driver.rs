@@ -16,7 +16,7 @@ use crate::geometry;
 pub use crate::image::Flips;
 use crate::image::LinearImage;
 use crate::overlay;
-use crate::pipeline::{self, FilmBase, Settings, film_base};
+use crate::pipeline::{self, FilmBase, Settings, film_base, flat, grade};
 use crate::{decode, encode};
 
 pub use crate::pipeline::FilmMode;
@@ -39,6 +39,12 @@ const OVERLAY_SAMPLE_MARKS: usize = 400;
 /// sample the base, once to convert. A handful is enough, and they are spread
 /// across the folder so one unusual frame cannot set the base for the roll.
 const BASE_SAMPLE: usize = 3;
+
+/// Largest per-frame exposure correction, in log10 density.
+///
+/// 2115 needs about 0.3 against the calibration key; the bound stops a
+/// deliberately dark scene from being rescued into daylight.
+const MAX_EXPOSURE_DENSITY: f32 = 0.4;
 
 /// What to convert, and where to put it.
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +112,29 @@ pub struct Job {
     /// than inferring it from frame statistics. When set, it is authoritative
     /// and no detector runs.
     pub film_base: Option<[f32; 3]>,
+    /// A per-channel gain measured from a blank light-table capture.
+    ///
+    /// Optional: without it the conversion runs unchanged. With it, the gain is
+    /// applied in linear light before the base is measured, which removes the
+    /// rig's smooth illumination field — measured at about ±4% across this
+    /// rig's frame, and a four-fold reduction in the border's low-frequency
+    /// variation.
+    pub flat: Option<flat::FlatField>,
+    /// Whether to place each frame's own density range on the print.
+    ///
+    /// The grade is the per-frame counterpart of the film base: it stretches the
+    /// frame's textured-cell percentile bounds onto the print's density span
+    /// (which fixes an exposure that is a stop hot and a per-frame channel
+    /// imbalance) and applies a bounded level anchor on the frame's own level.
+    /// Nothing here is pooled: a frame's level is the frame's own.
+    pub autograde: bool,
+    /// Long side of the delivered positive, in pixels; `0` keeps full size.
+    ///
+    /// Delivery is a box average, so the output is what a screen shows anyway:
+    /// nine source pixels in every delivered pixel, which is also where the
+    /// measured noise drops by 2.7×. A scan delivered at full size is a working
+    /// file, not the finished positive.
+    pub max_dimension: u32,
 }
 
 /// What happened to one frame.
@@ -251,15 +280,15 @@ pub fn run(job: &Job) -> Report {
 
     // Slide without normalization needs no base: skip the expensive pooled
     // measurement and the per-frame detection entirely.
-    let base = if needs_measured_base(job.mode, job.slide_normalize) {
-        pooled_base(job, &inputs)
+    let calibration = if needs_measured_base(job.mode, job.slide_normalize) {
+        roll_calibration(job, &inputs)
     } else {
-        None
+        RollCalibration::default()
     };
 
     let outcomes = inputs
         .par_iter()
-        .map(|input| convert_one(job, input, base.as_ref()))
+        .map(|input| convert_one(job, input, calibration.base.as_ref()))
         .collect();
 
     Report { outcomes }
@@ -291,6 +320,9 @@ fn convert_one(job: &Job, input: &Path, base: Option<&FilmBase>) -> Outcome {
         job.meter,
         job.mode,
         job.slide_normalize,
+        job.flat.as_ref(),
+        job.autograde,
+        job.max_dimension,
     ) {
         Ok(()) => Outcome::Converted(output),
         Err(err) => Outcome::Failed(input.to_path_buf(), err.to_string()),
@@ -357,12 +389,23 @@ pub fn convert_frame(
     meter: bool,
     mode: FilmMode,
     slide_normalize: bool,
+    flat: Option<&flat::FlatField>,
+    autograde: bool,
+    max_dimension: u32,
 ) -> Result<(), Error> {
     let scan = decode::decode(input)?;
 
     // Orient before anything is measured: the flips are the operator's
     // decision about which side of the film faced the lens.
     let uncropped = scan.linear.flipped(flips);
+
+    // The rig's illumination field, when a blank was supplied. It is applied
+    // before the base is measured, so the base and every density are read on the
+    // corrected light.
+    let uncropped = match flat {
+        Some(field) => field.flatten(&uncropped),
+        None => uncropped,
+    };
 
     // Find the frame once. Its punch bands and the film they bound are what the
     // base is measured from; its rectangle is what a crop would use, when the
@@ -410,12 +453,23 @@ pub fn convert_frame(
     // the base is measured and the frame is located, so the region it reads is the
     // exposure rather than the rebate or the light table. The model is for
     // negatives/film casts only, so it is skipped for slide.
-    let mut frame_settings = *settings;
+    let mut frame_settings = match base {
+        Some(base) => exposed_settings(settings, &uncropped, base, &frame),
+        None => *settings,
+    };
     if meter
         && mode != FilmMode::Slide
         && let Some(base) = base
     {
         frame_settings = metered_settings(&frame_settings, &uncropped, base, &frame);
+    }
+    // The grade places the frame's own range; slide is the positive and B&W has
+    // no per-channel range to balance, so only the color negative is graded.
+    if autograde
+        && mode == FilmMode::ColorNegative
+        && let Some(base) = base
+    {
+        frame_settings = graded_settings(&frame_settings, &uncropped, base, &frame);
     }
 
     // One dispatcher for every mode; slide's normalize option rides alongside
@@ -454,19 +508,34 @@ pub fn convert_frame(
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
-    encode::encode(&positive, output)?;
+    // Delivery comes last: the grade, the denoise and the print all work at the
+    // scan's resolution, and only the finished positive is reduced.
+    encode::encode(&positive.downscaled(max_dimension), output)?;
     Ok(())
 }
 
-/// The base a run starts from: the pool, or `None` when one was supplied by hand.
+/// The roll's film constants, measured from a spread of frames.
+///
+/// Only constants belong here. The base is set by the stock, the processing and
+/// the rig — the same film on every frame — so it is pooled to beat scan noise.
+/// Anything inside the exposed frame (level, cast, bounds) is the frame's own
+/// and is measured per frame; pooling it would let one scene move another.
+#[derive(Debug, Default, Clone, Copy)]
+struct RollCalibration {
+    /// The pooled film base, when the roll could be sampled.
+    base: Option<FilmBase>,
+}
+
+/// The roll calibration a run starts from, empty when a base was supplied by hand.
 ///
 /// A hand-supplied base is authoritative. The documented precedence puts the
 /// operator's value ahead of every detector, and the base is a roll property, so
 /// supplying it disables the pooled estimate for the whole run — not only for the
-/// frames the pool would have failed to measure.
-fn pooled_base(job: &Job, inputs: &[PathBuf]) -> Option<FilmBase> {
+/// frames the pool would have failed to measure. The grade's level then falls
+/// back to each frame's own midpoint.
+fn roll_calibration(job: &Job, inputs: &[PathBuf]) -> RollCalibration {
     if job.film_base.is_some() {
-        return None;
+        return RollCalibration::default();
     }
     roll_base(inputs, job.flips, job.base_sample)
 }
@@ -474,33 +543,33 @@ fn pooled_base(job: &Job, inputs: &[PathBuf]) -> Option<FilmBase> {
 /// Measures the roll's film base from a spread of frames.
 ///
 /// Frames are sampled evenly across the folder and the per-channel median is
-/// taken, so one odd frame — a blank, a very dense night shot — cannot set the
-/// base for the whole roll. Returns `None` when nothing could be sampled, and
-/// callers then fall back to measuring per frame.
-fn roll_base(inputs: &[PathBuf], flips: Flips, base_sample: Option<[f32; 4]>) -> Option<FilmBase> {
+/// taken, so one odd frame's *measurement* cannot set the base. The base itself
+/// is the same unexposed film on every frame; nothing inside the exposed frame
+/// is pooled.
+fn roll_base(inputs: &[PathBuf], flips: Flips, base_sample: Option<[f32; 4]>) -> RollCalibration {
     if inputs.len() <= 1 {
         // Nothing to pool, and one frame is its own best estimate.
-        return None;
+        return RollCalibration::default();
     }
 
     let step = (inputs.len() / BASE_SAMPLE).max(1);
-    let mut sampled: Vec<FilmBase> = inputs
-        .iter()
-        .step_by(step)
-        .take(BASE_SAMPLE)
-        .filter_map(|input| {
-            let scan = decode::decode(input).ok()?;
-            let oriented = scan.linear.flipped(flips);
-            let frame =
-                geometry::find(&oriented).unwrap_or_else(|| geometry::Frame::whole(&oriented));
-            // A frame with nothing to measure contributes nothing; the
-            // conversion refuses rather than guessing if none of them does.
-            roll_frame_base(&oriented, &frame, base_sample)
-        })
-        .collect();
+    let mut sampled: Vec<FilmBase> = Vec::new();
+    for input in inputs.iter().step_by(step).take(BASE_SAMPLE) {
+        let Ok(scan) = decode::decode(input) else {
+            continue;
+        };
+        let oriented = scan.linear.flipped(flips);
+        let frame = geometry::find(&oriented).unwrap_or_else(|| geometry::Frame::whole(&oriented));
+        // A frame with nothing to measure contributes nothing; the conversion
+        // refuses rather than guessing if none of them does.
+        let Some(base) = roll_frame_base(&oriented, &frame, base_sample) else {
+            continue;
+        };
+        sampled.push(base);
+    }
 
     if sampled.is_empty() {
-        return None;
+        return RollCalibration::default();
     }
 
     let mut transmittance = [0.0f32; 3];
@@ -515,9 +584,11 @@ fn roll_base(inputs: &[PathBuf], flips: Flips, base_sample: Option<[f32; 4]>) ->
     }
     sampled.clear();
 
-    Some(FilmBase {
-        transmittance: transmittance.map(|value| value.max(f32::MIN_POSITIVE)),
-    })
+    RollCalibration {
+        base: Some(FilmBase {
+            transmittance: transmittance.map(|value| value.max(f32::MIN_POSITIVE)),
+        }),
+    }
 }
 
 /// One sampled frame's base for the roll measurement.
@@ -557,6 +628,34 @@ fn measured_between_sprockets(image: &LinearImage, frame: &geometry::Frame) -> O
     (base != FilmBase::IDENTITY).then_some(base)
 }
 
+/// The settings with this frame's own print exposure folded in.
+///
+/// The level is the frame's median luma density against the profile's
+/// calibration key, bounded. Per frame: a dark neighbour cannot move this
+/// frame's exposure, because nothing inside the exposed frame is pooled.
+fn exposed_settings(
+    settings: &Settings,
+    image: &LinearImage,
+    base: &FilmBase,
+    frame: &geometry::Frame,
+) -> Settings {
+    let mut settings = *settings;
+    let Some(key) = settings.key_density else {
+        return settings;
+    };
+    let region = frame.sample_region().exposure_region(image, base);
+    let Some(level) = pipeline::meter::level(
+        image,
+        base,
+        region.rect_fractions(image),
+        settings.crosstalk,
+    ) else {
+        return settings;
+    };
+    settings.exposure = Some((level - key).clamp(-MAX_EXPOSURE_DENSITY, MAX_EXPOSURE_DENSITY));
+    settings
+}
+
 /// The settings with the frame's metered printer point folded in, or unchanged
 /// when the frame cannot be metered.
 ///
@@ -579,6 +678,44 @@ fn metered_settings(
     let floor = settings.density_floor.unwrap_or([0.0; 3]);
     Settings {
         density_floor: Some([0, 1, 2].map(|channel| floor[channel] - metering.correction[channel])),
+        ..*settings
+    }
+}
+
+/// The settings with the frame's automatic grade folded in, or unchanged when
+/// the frame cannot be measured.
+///
+/// The grade records what the frame measures — its textured-cell density bounds
+/// and its level — while the print's span and gray come from the settings, so
+/// this only writes the per-frame operand. The analysis region is the same
+/// exposure region the meter uses.
+fn graded_settings(
+    settings: &Settings,
+    image: &LinearImage,
+    base: &FilmBase,
+    frame: &geometry::Frame,
+) -> Settings {
+    let region = frame.sample_region().exposure_region(image, base);
+    let floor = settings.density_floor.unwrap_or([0.0; 3]);
+    let Some(measurement) = grade::measure(
+        image,
+        base,
+        region.rect_fractions(image),
+        pipeline::IDENTITY,
+        floor,
+    ) else {
+        return *settings;
+    };
+    if std::env::var_os("GRAINBASE_TRACE").is_some() {
+        eprintln!(
+            "trace: grade dense {:?} thin {:?} midpoint {:?}",
+            measurement.dense, measurement.thin, measurement.midpoint
+        );
+    }
+    // A one-frame roll has no pool, and one frame is its own best estimate —
+    // the per-frame Auto Density a single frame can have.
+    Settings {
+        grade: Some(grade::Grade::new(&measurement, None)),
         ..*settings
     }
 }
@@ -754,6 +891,9 @@ mod tests {
             base_sample: None,
             film_base: None,
             slide_normalize: false,
+            flat: None,
+            autograde: false,
+            max_dimension: 0,
         });
 
         assert!(report.outcomes.is_empty(), "got {:?}", report.outcomes);
@@ -788,6 +928,9 @@ mod tests {
             base_sample: None,
             film_base: None,
             slide_normalize: false,
+            flat: None,
+            autograde: false,
+            max_dimension: 0,
         });
 
         assert_eq!(report.failures().len(), 1);
@@ -813,11 +956,14 @@ mod tests {
             base_sample: None,
             film_base: Some([0.8, 0.5, 0.3]),
             slide_normalize: false,
+            flat: None,
+            autograde: false,
+            max_dimension: 0,
         };
 
+        let calibration = roll_calibration(&job, &inputs);
         assert_eq!(
-            pooled_base(&job, &inputs),
-            None,
+            calibration.base, None,
             "a manual base must not be overridden by the pool"
         );
     }

@@ -75,6 +75,7 @@ struct Cli {
     base_sample: Option<[f32; 4]>,
 
     /// Per-channel density white points `r,g,b`, overriding a profile's.
+    /// With a profile's measured tone curve, the ceiling no longer applies.
     ///
     /// The one knob that moves a color cast: a channel rendering too bright has
     /// its white point too low. Tune by eye against a known neutral in the
@@ -84,20 +85,39 @@ struct Cli {
     density_max: Option<[f32; 3]>,
 
     /// Per-channel density black points `r,g,b`, overriding a profile's.
+    /// With a measured tone curve, the floor still shifts the curve's input.
     #[arg(long, value_name = "R,G,B", value_parser = parse_base_rgb)]
     density_floor: Option<[f32; 3]>,
 
-    /// Chroma denoise strength, the Gaussian's sigma in pixels. Zero disables.
+    /// The older placed-positive chroma denoise, in CIELAB a*/b* blur radius.
+    /// Superseded by --density-denoise; kept for comparison.
     #[arg(long)]
     chroma_denoise: Option<f32>,
 
-    /// Per-channel print-curve contrast `r,g,b`, overriding a profile's. Above
-    /// 1 deepens shadows, below 1 lifts them.
+    /// Corrected-density denoise strength: 1.0 is the measured noise, 0
+    /// disables. Applied before the print placement. It is a luminance filter,
+    /// so it reduces film grain as well as sensor speckle.
+    #[arg(long)]
+    density_denoise: Option<f32>,
+
+    /// Blank light-table capture (no film) for the flat-field gain.
+    ///
+    /// Same lens, aperture, focus and table brightness as the scans. The gain is
+    /// a per-channel multiplication in linear light; it corrects the rig's
+    /// illumination field, not the film. Off by default: leaving it off keeps the
+    /// capture's own gentle vignette, applying it removes that field entirely.
+    #[arg(long)]
+    flat: Option<PathBuf>,
+
+    /// Per-channel analytic print-curve contrast `r,g,b`, overriding a profile's.
+    /// Above 1 deepens shadows, below 1 lifts them. Must be passed together with
+    /// --pivot-density; together they disable a profile's measured tone curve.
     #[arg(long, value_name = "R,G,B", value_parser = parse_base_rgb)]
     gamma: Option<[f32; 3]>,
 
     /// Per-channel density a correctly exposed gray measures at `r,g,b`, for
-    /// the print curve's pivot. Needs --gamma.
+    /// the analytic print curve's pivot. Must be passed together with --gamma;
+    /// together they disable a profile's measured tone curve.
     #[arg(long, value_name = "R,G,B", value_parser = parse_base_rgb)]
     pivot_density: Option<[f32; 3]>,
 
@@ -118,6 +138,14 @@ struct Cli {
     /// effect on the maintainer's fixtures is measured.
     #[arg(long)]
     meter: bool,
+
+    /// Long side of the delivered positive, in pixels; `0` keeps the scan size.
+    ///
+    /// Delivery is a box average to the size a screen shows. The lab delivers
+    /// 1545 px and the measured noise falls 2.7× at 2000 px; the full scan stays
+    /// the working file.
+    #[arg(long, default_value_t = 2000, value_name = "PIXELS")]
+    max_dimension: u32,
 
     /// Normalize a slide scan by its clear film base.
     ///
@@ -182,6 +210,11 @@ struct FitArgs {
     /// the 24 patch sample windows. Defaults to `<capture stem>-overlay.png`.
     #[arg(long)]
     overlay: bool,
+
+    /// Blank light-table capture for the flat-field gain. The profile is fitted
+    /// on the corrected light, so the conversion must use the same blank.
+    #[arg(long)]
+    flat: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -326,13 +359,27 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    let analytic_curve_override = match (cli.gamma.is_some(), cli.pivot_density.is_some()) {
+        (true, true) => true,
+        (false, false) => false,
+        _ => {
+            eprintln!("--gamma and --pivot-density must be passed together");
+            return ExitCode::FAILURE;
+        }
+    };
     let settings =
         match load_profile(cli.profile.as_deref(), cli.mode.into()).map(|settings| Settings {
             density_max: cli.density_max.or(settings.density_max),
             density_floor: cli.density_floor.or(settings.density_floor),
             gamma: cli.gamma.or(settings.gamma),
             pivot_density: cli.pivot_density.or(settings.pivot_density),
+            tone_curve: if analytic_curve_override {
+                None
+            } else {
+                settings.tone_curve
+            },
             chroma_denoise: cli.chroma_denoise.unwrap_or(settings.chroma_denoise),
+            density_denoise: cli.density_denoise.unwrap_or(settings.density_denoise),
             ..settings
         }) {
             Ok(settings) => settings,
@@ -342,21 +389,26 @@ fn main() -> ExitCode {
             }
         };
 
+    let flips = Flips {
+        horizontal: cli.flip_h,
+        vertical: cli.flip_v,
+    };
+    let flat = cli.flat.as_deref().and_then(|path| load_flat(path, flips));
     let report = run(&Job {
         input,
         output,
         mode: cli.mode.into(),
         settings,
         crop: cli.crop,
-        flips: Flips {
-            horizontal: cli.flip_h,
-            vertical: cli.flip_v,
-        },
+        flips,
         base_sample: cli.base_sample,
         film_base: cli.film_base,
         overlay: cli.overlay,
         meter: cli.meter,
         slide_normalize: cli.normalize,
+        flat,
+        autograde: false,
+        max_dimension: cli.max_dimension,
     });
 
     println!(
@@ -375,6 +427,21 @@ fn main() -> ExitCode {
         eprintln!("  {}: {reason}", path.display());
     }
     ExitCode::FAILURE
+}
+
+/// Decodes a blank capture and turns it into a flat-field gain.
+///
+/// The blank must be oriented like the scans: the gain is compared pixel for
+/// pixel with each frame. A blank that cannot be read is reported and ignored —
+/// the conversion still runs, just without the correction.
+fn load_flat(path: &Path, flips: Flips) -> Option<grainbase::pipeline::flat::FlatField> {
+    match decode::decode(path) {
+        Ok(scan) => grainbase::pipeline::flat::FlatField::from_blank(&scan.linear.flipped(flips)),
+        Err(err) => {
+            eprintln!("could not decode flat field {}: {err}", path.display());
+            None
+        }
+    }
 }
 
 /// Reads a lab-targets file: 24 lines of `R G B` sRGB byte values — the 18
@@ -398,6 +465,28 @@ fn read_targets(path: &Path) -> Result<[[f32; 3]; 24], String> {
         *value = [parts[0] / 255.0, parts[1] / 255.0, parts[2] / 255.0];
     }
     Ok(values)
+}
+
+/// Writes the calibration key: the chart frame's own median luma density.
+///
+/// Every frame is later placed against this key, per frame; the key itself is a
+/// profile constant of the film and rig.
+fn set_calibration_key(
+    profile: &mut Profile,
+    image: &grainbase::LinearImage,
+    base: &FilmBase,
+    frame: &geometry::Frame,
+) {
+    let region = frame.sample_region().exposure_region(image, base);
+    if let Some(key) = grainbase::pipeline::meter::level(
+        image,
+        base,
+        region.rect_fractions(image),
+        profile.settings.crosstalk,
+    ) {
+        println!("calibration key density {key:.4}");
+        profile.settings.key_density = Some(key);
+    }
 }
 
 /// Fits a profile from a chart capture and writes it to disk.
@@ -430,6 +519,16 @@ fn run_fit(args: FitArgs) -> ExitCode {
         horizontal: args.flip_h,
         vertical: args.flip_v,
     });
+    // The same flat field the conversion will apply, so the fit is on the light
+    // the render will see.
+    let flips = Flips {
+        horizontal: args.flip_h,
+        vertical: args.flip_v,
+    };
+    let uncropped = match args.flat.as_deref().and_then(|path| load_flat(path, flips)) {
+        Some(field) => field.flatten(&uncropped),
+        None => uncropped,
+    };
 
     let frame = calibration_frame(&uncropped);
     let base = match calibration_base(&uncropped, &frame, args.film_base, args.base_sample) {
@@ -492,7 +591,7 @@ fn run_fit(args: FitArgs) -> ExitCode {
             std::process::exit(1);
         })
     });
-    let profile = match grainbase::pipeline::chart::fit_capture_with_targets(
+    let mut profile = match grainbase::pipeline::chart::fit_capture_with_targets(
         &measurements,
         &args.film,
         &args.camera,
@@ -504,6 +603,8 @@ fn run_fit(args: FitArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    set_calibration_key(&mut profile, &uncropped, &base, &frame);
 
     let output = match write_profile(&profile, args.out, &args.capture) {
         Ok(output) => output,

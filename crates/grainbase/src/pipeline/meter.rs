@@ -29,7 +29,7 @@
 
 use crate::image::LinearImage;
 
-use super::{FilmBase, MAX_DENSITY};
+use super::{FilmBase, MAX_DENSITY, mix};
 
 /// Kodak's published LAD aims for a **camera** color negative: the Status-M
 /// densities above base of a correctly exposed 16% `Munsell` N4.5 patch, in
@@ -63,7 +63,7 @@ const BLOCK: usize = 16;
 const TRIM: f32 = 0.10;
 
 /// Fewest blocks for the integral to mean anything.
-const MIN_BLOCKS: usize = 16;
+pub(crate) const MIN_BLOCKS: usize = 16;
 
 /// Channel spread, in density, at or below which the frame is balanced: the
 /// channels sit as close to neutral as a real scene gets, so the integral is
@@ -104,6 +104,22 @@ fn coordinate(value: usize) -> f32 {
     value as f32
 }
 
+/// One metering block: its mean density and its internal variation.
+///
+/// The density is taken from the block's *mean* transmittance, so grain and
+/// speckle average out; the activity is the standard deviation of the block's
+/// per-pixel luma, which is what tells a textured scene cell from a flat patch,
+/// the unexposed base, or the light table.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Block {
+    /// Density of the block's mean transmittance, per channel.
+    pub density: [f32; 3],
+    /// Standard deviation of the block's per-pixel luma, in the scan's linear
+    /// units. A flat cell sits at the scan's own noise; an edge or texture in
+    /// the cell raises it well above.
+    pub activity: f32,
+}
+
 /// Meters one frame's integral color.
 ///
 /// `rect` is `[x0, y0, x1, y1]` in fractions of the image width and height — the
@@ -113,13 +129,13 @@ fn coordinate(value: usize) -> f32 {
 /// metering had been asked for.
 #[must_use]
 pub fn meter(image: &LinearImage, base: &FilmBase, rect: [f32; 4]) -> Option<Metering> {
-    let mut blocks = block_densities(image, base, rect);
+    let mut blocks = blocks(image, base, rect);
     if blocks.len() < MIN_BLOCKS {
         return None;
     }
 
     let integral = [0, 1, 2].map(|channel| {
-        let mut values: Vec<f32> = blocks.iter().map(|block| block[channel]).collect();
+        let mut values: Vec<f32> = blocks.iter().map(|block| block.density[channel]).collect();
         trimmed_mean(&mut values)
     });
     blocks.clear();
@@ -141,29 +157,26 @@ pub fn meter(image: &LinearImage, base: &FilmBase, rect: [f32; 4]) -> Option<Met
     })
 }
 
-/// One density per block, from each block's mean transmittance.
+/// The region's pixel bounds: `(x0, y0, x1, y1)`, clamped to the image.
 ///
-/// Integral density is the density of the *average* transmittance, not the
-/// average of the per-pixel densities: taking the mean first is what makes a
-/// grain-free measurement of the light the film actually passed.
+/// The one conversion from a fractional analysis region to pixel coordinates;
+/// the block sampler and the per-frame grade both read it, so neither can drift
+/// from the other. Returns `None` for a region with no pixels.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "block bounds are clamped to the image's pixel count before the \
-              index casts, and source coordinates are photograph-sized"
+    reason = "bounds are clamped to the image's pixel count before the index \
+              casts, and source coordinates are photograph-sized"
 )]
-pub(crate) fn block_densities(
+pub(crate) fn pixel_rect(
     image: &LinearImage,
-    base: &FilmBase,
     rect: [f32; 4],
-) -> Vec<[f32; 3]> {
-    let (pixels, _remainder) = image.data.as_chunks::<3>();
+) -> Option<(usize, usize, usize, usize)> {
     let width = image.width as usize;
     let height = image.height as usize;
-    if pixels.is_empty() || width == 0 || height == 0 {
-        return Vec::new();
+    if width == 0 || height == 0 {
+        return None;
     }
-
     let x0 = (rect[0] * coordinate(width))
         .clamp(0.0, coordinate(width))
         .floor() as usize;
@@ -178,9 +191,30 @@ pub(crate) fn block_densities(
         .clamp(0.0, coordinate(height))
         .ceil()
         .min(coordinate(height)) as usize;
-    if x1 <= x0 || y1 <= y0 {
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+/// One block per `BLOCK × BLOCK` cell of `rect`.
+///
+/// Integral density is the density of the *average* transmittance, not the
+/// average of the per-pixel densities: taking the mean first is what makes a
+/// grain-free measurement of the light the film actually passed. The activity is
+/// the luma's standard deviation inside the same cell, which is the quantity the
+/// per-frame grade's textured-cell filter reads.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the activity is accumulated in f64 for stability and stored in the \
+              block as f32, whose range and precision the comparison is scaled to"
+)]
+pub(crate) fn blocks(image: &LinearImage, base: &FilmBase, rect: [f32; 4]) -> Vec<Block> {
+    let (pixels, _remainder) = image.data.as_chunks::<3>();
+    let width = image.width as usize;
+    if pixels.is_empty() || width == 0 || image.height == 0 {
         return Vec::new();
     }
+    let Some((x0, y0, x1, y1)) = pixel_rect(image, rect) else {
+        return Vec::new();
+    };
 
     let mut blocks = Vec::new();
     let mut y = y0;
@@ -190,10 +224,18 @@ pub(crate) fn block_densities(
         while x < x1 {
             let column_end = (x + BLOCK).min(x1);
             let mut sums = [0.0f32; 3];
+            // f64 accumulation: a flat cell's variance is the difference of two
+            // nearly equal f32 sums, and the cancellation error would read as
+            // texture.
+            let mut luma_sum = 0.0f64;
+            let mut luma_square_sum = 0.0f64;
             let mut count = 0usize;
             for row in y..row_end {
                 for column in x..column_end {
                     let pixel = pixels[row * width + column];
+                    let luma = f64::from((pixel[0] + pixel[1] + pixel[2]) / 3.0);
+                    luma_sum += luma;
+                    luma_square_sum += luma * luma;
                     for (sum, channel) in sums.iter_mut().zip(pixel) {
                         *sum += channel;
                     }
@@ -203,9 +245,15 @@ pub(crate) fn block_densities(
             if count > 0 {
                 let count = coordinate(count);
                 let mean = sums.map(|sum| sum / count);
-                blocks.push(
-                    [0, 1, 2].map(|channel| density_of(mean[channel], base.transmittance[channel])),
-                );
+                let luma_mean = luma_sum / f64::from(count);
+                let variance = (luma_square_sum / f64::from(count) - luma_mean * luma_mean)
+                    .max(0.0)
+                    .sqrt();
+                blocks.push(Block {
+                    density: [0, 1, 2]
+                        .map(|channel| density_of(mean[channel], base.transmittance[channel])),
+                    activity: variance as f32,
+                });
             }
             x = column_end;
         }
@@ -223,6 +271,38 @@ fn density_of(value: f32, base: f32) -> f32 {
     let base = base.max(f32::MIN_POSITIVE);
     let transmittance = (value / base).clamp(0.0, 1.0);
     (-transmittance.log10()).min(MAX_DENSITY)
+}
+
+/// The frame's median luma density over the region, from block means.
+///
+/// The level an automatic print reads: a robust middle of the picture, on the
+/// same corrected-density axis the print curve uses. Per frame by construction;
+/// nothing outside the frame is involved. Rec. 709 luma weights.
+#[must_use]
+pub fn level(
+    image: &LinearImage,
+    base: &FilmBase,
+    rect: [f32; 4],
+    crosstalk: [[f32; 3]; 3],
+) -> Option<f32> {
+    let blocks = blocks(image, base, rect);
+    if blocks.len() < MIN_BLOCKS {
+        return None;
+    }
+    let mut luma: Vec<f32> = blocks
+        .iter()
+        .map(|block| {
+            let corrected = mix(crosstalk, block.density);
+            0.2126 * corrected[0] + 0.7152 * corrected[1] + 0.0722 * corrected[2]
+        })
+        .collect();
+    luma.sort_unstable_by(f32::total_cmp);
+    let middle = luma.len() / 2;
+    Some(if luma.len().is_multiple_of(2) {
+        f32::midpoint(luma[middle - 1], luma[middle])
+    } else {
+        luma[middle]
+    })
 }
 
 /// The mean of `values` with the extreme [`TRIM`] dropped from each end.

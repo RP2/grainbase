@@ -21,11 +21,15 @@
 
 pub mod bw;
 pub mod chart;
+pub mod denoise;
 pub mod film_base;
 pub mod fit;
+pub mod flat;
+pub mod grade;
 pub mod meter;
 pub mod percentile;
 pub mod slide;
+pub mod tone;
 pub mod wedge;
 
 pub use film_base::FilmBase;
@@ -129,8 +133,8 @@ pub struct Settings {
     /// value. Default is three zeros: no black-point lift, straight inversion.
     pub density_floor: Option<[f32; 3]>,
 
-    /// The print curve's contrast exponent per channel, or `None` for a
-    /// straight line — which is the default render.
+    /// The analytic print curve's contrast exponent per channel, used when no
+    /// measured tone curve is present, or `None` for a straight line.
     ///
     /// The physical print does not map density to reflection linearly: the
     /// paper's characteristic curve has a toe and a shoulder, and the
@@ -142,8 +146,8 @@ pub struct Settings {
     /// exposure compensation — it changes shape, not placement.
     pub gamma: Option<[f32; 3]>,
 
-    /// The density a correctly-exposed gray measures at, per channel, for the
-    /// print curve's pivot anchor.
+    /// The analytic fallback's pivot density per channel, used when no measured
+    /// tone curve is present.
     ///
     /// Anchors the curve: the pivot density maps to the reference gray
     /// positive value, both pieces meeting there with continuous slope. Per
@@ -153,6 +157,13 @@ pub struct Settings {
     /// the stock's own values. `None` means no pivot: no curve was requested,
     /// which pairs with `gamma: None`.
     pub pivot_density: Option<[f32; 3]>,
+
+    /// Measured per-channel print curves through the neutral ramp.
+    ///
+    /// When present, this is the complete placement curve. The density floor
+    /// still shifts its input for per-frame metering; `density_max` is inert,
+    /// as are `gamma` and `pivot_density`.
+    pub tone_curve: Option<tone::ToneCurve>,
 
     /// Dye crosstalk correction, applied to density before it is scaled.
     ///
@@ -167,18 +178,46 @@ pub struct Settings {
     /// are the film itself, fitted by the maintainer's capture protocol.
     pub crosstalk: [[f32; 3]; 3],
 
-    /// Chroma denoise strength, in source-pixel blur radius.
-    ///
-    /// The density transform amplifies per-pixel transmittance noise in the
-    /// thin channels into large density swings, and the unmix decorrelates
-    /// the channels, so the render's chroma noise runs several times the
-    /// lab's (measured 2026-11-16: patch sample std 8-22 against the lab's
-    /// 2-4 at matched size). Denoising the chroma alone keeps the luma grain —
-    /// which measures comparable to the lab's — while removing the colored
-    /// speckle. Default 5: at a 24 MP scan that is the smoothing the lab's
-    /// own 4x-downscaled delivery applies to the same noise, and it brings
-    /// the measured chroma noise to parity.
+    /// Chroma denoise strength of the *placed* positive, in CIELAB a*/b*
+    /// blur radius. The delivered default is 5.0: the capture's chroma noise
+    /// runs above the reference's, and at delivery size 5.0 measured visibly
+    /// cleaner than the reference's 2.5 without touching L. Density denoise is
+    /// off; this is the only filter on colour.
     pub chroma_denoise: f32,
+
+    /// Strength of the corrected-density denoise, applied before the print
+    /// placement. 1.0 is the measured noise; 0 disables it.
+    ///
+    /// The per-pixel noise of the corrected densities is common-mode (the
+    /// channels' noise is positively correlated), so this is a luminance filter:
+    /// a chroma-only filter measurably does nothing. It also touches film grain,
+    /// which shares its scale; that is accepted, because grain that cannot be
+    /// distinguished from visible speckle is not a look a renderer can protect.
+    /// See [`denoise`].
+    pub density_denoise: f32,
+
+    /// Per-frame print exposure, in log10 density units; positive darkens.
+    ///
+    /// The driver derives it from this frame's own median density against
+    /// [`Settings::key_density`], bounded. Never pooled: a frame's exposure
+    /// belongs to the frame.
+    pub exposure: Option<f32>,
+
+    /// The calibration frame's median luma density: the exposure reference.
+    ///
+    /// `fit` writes it from the chart frame, so every frame of a roll is placed
+    /// relative to the same key while the correction itself is measured per
+    /// frame. `None` disables per-frame exposure.
+    pub key_density: Option<f32>,
+
+    /// Per-frame automatic grade: the frame's own textured-cell density bounds
+    /// stretched onto the print's density span, with the roll's level anchor.
+    ///
+    /// Never serialized or fitted. It is a per-frame operand the driver
+    /// composes from the frame itself, exactly as the meter's correction is
+    /// written into [`Settings::density_floor`]; a profile carries the print,
+    /// not the frame. `None` renders the frame ungraded.
+    pub grade: Option<grade::Grade>,
 }
 
 impl Default for Settings {
@@ -188,8 +227,13 @@ impl Default for Settings {
             density_floor: None,
             gamma: None,
             pivot_density: None,
+            tone_curve: None,
             crosstalk: IDENTITY,
-            chroma_denoise: 2.5,
+            chroma_denoise: 5.0,
+            density_denoise: 0.0,
+            exposure: None,
+            key_density: None,
+            grade: None,
         }
     }
 }
@@ -228,10 +272,13 @@ pub(crate) fn curve_from_settings(
     }
 }
 
-/// Renders one channel's corrected density through the linear floor/ceiling
-/// map, then through the print curve when one was requested.
+/// Renders one channel's corrected density through a measured tone curve, or
+/// through the linear floor/ceiling map and analytic print curve as a fallback.
 ///
-/// The curve is a two-piece power map around the pivot: every piece is a
+/// A measured curve reads at `density - floor`, preserving the meter's density
+/// shift. Its fitted knots replace the ceiling, gamma, and pivot placement.
+///
+/// The analytic curve is a two-piece power map around the pivot: every piece is a
 /// gamma curve whose value and slope meet at the pivot, so a gray renders at
 /// the reference gray and the toe/shoulder bend around it per channel. The
 /// exponent is `gamma` itself, so a gamma ratio above 1 deepens shadows —
@@ -242,8 +289,13 @@ pub(crate) fn render(
     floor: f32,
     ceiling: f32,
     curve: Option<&([f32; 3], [f32; 3])>,
+    tone_curve: Option<&tone::ToneCurve>,
     channel: usize,
 ) -> f32 {
+    if let Some(curve) = tone_curve {
+        return curve.evaluate(channel, density - floor);
+    }
+
     let linear = ((density - floor) / ceiling).clamp(0.0, 1.0);
     let Some((pivot, gamma)) = curve else {
         return linear;
@@ -256,6 +308,87 @@ pub(crate) fn render(
         pivot_value + (1.0 - pivot_value) * remaining.powf(exponent)
     } else {
         pivot_value * (linear / position).powf(exponent)
+    }
+}
+
+/// The per-frame grade's placement: where the frame's density span lands on the
+/// print, and the level the anchor moves it by.
+///
+/// The target is the print's own density span — the measured curve's knot range
+/// when there is one, the ceiling otherwise — so the frame's measured range lands
+/// where the chart's range did. Both arrays are per channel and are computed once
+/// per frame, not per pixel.
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    grade: grade::Grade,
+    /// The shared normalized print, when a measured curve is present: every
+    /// channel reads the same tone-versus-position curve, which is what gives
+    /// them equal slopes.
+    normalized: Option<tone::ToneCurve>,
+    /// The absolute density span, for a print with no measured curve (or one
+    /// whose normalization is degenerate).
+    target: Option<[[f32; 2]; 3]>,
+    anchor: [f32; 3],
+}
+
+impl Placement {
+    fn new(grade: grade::Grade, settings: &Settings, density_max: [f32; 3]) -> Self {
+        if let Some(curve) = settings.tone_curve {
+            // The profile is fitted in the chart frame's normalized coordinates,
+            // so its knots are already positions: read them as stored.
+            return Self {
+                grade,
+                normalized: Some(curve),
+                target: None,
+                anchor: std::array::from_fn(|channel| grade.normalized_anchor(channel)),
+            };
+        }
+        let target: [[f32; 2]; 3] = std::array::from_fn(|channel| {
+            settings
+                .tone_curve
+                .map_or([0.0, density_max[channel]], |curve| {
+                    [
+                        curve.density()[channel][0],
+                        curve.density()[channel][tone::KNOTS - 1],
+                    ]
+                })
+        });
+        let anchor = std::array::from_fn(|channel| {
+            grade.anchor(channel) * grade.scale(channel, target[channel])
+        });
+        Self {
+            grade,
+            normalized: None,
+            target: Some(target),
+            anchor,
+        }
+    }
+
+    fn place(
+        &self,
+        channel: usize,
+        density: f32,
+        settings: &Settings,
+        density_max: [f32; 3],
+        analytic: Option<&([f32; 3], [f32; 3])>,
+    ) -> f32 {
+        if let Some(normalized) = &self.normalized {
+            // The planes are already normalized positions when a measured curve
+            // is present; only the anchor moves them.
+            return normalized.evaluate(channel, density - self.anchor[channel]);
+        }
+        let target = self.target.expect("a placement has a span")[channel];
+        let density = self
+            .grade
+            .apply(channel, density, target, self.anchor[channel]);
+        render(
+            density,
+            0.0,
+            density_max[channel],
+            analytic,
+            settings.tone_curve.as_ref(),
+            channel,
+        )
     }
 }
 
@@ -284,75 +417,158 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
     // base, so the floor is zero unless the operator fixes one.
     let floor = settings.density_floor.unwrap_or([0.0; 3]);
     let curve = curve_from_settings(settings, floor, density_max);
+    // The grade's input is the print curve's input, so the floor is subtracted
+    // here and the placement then runs with a zero floor.
+    let placement = settings
+        .grade
+        .map(|grade| Placement::new(grade, settings, density_max));
+    // A print exposure is a gain on the finished print light, not a shift on the
+    // density axis: applied before the curve it would push shadows into the toe
+    // and lift the black. Positive logD darkens.
+    let gain = 10f32.powf(-settings.exposure.unwrap_or(0.0));
+    let place = |corrected: [f32; 3]| {
+        std::array::from_fn(|channel| {
+            // The planes already had the floor subtracted before the unmix.
+            let density = corrected[channel];
+            let tone = match placement {
+                Some(placement) => {
+                    placement.place(channel, density, settings, density_max, curve.as_ref())
+                }
+                None => render(
+                    density,
+                    0.0,
+                    density_max[channel],
+                    curve.as_ref(),
+                    settings.tone_curve.as_ref(),
+                    channel,
+                ),
+            };
+            (tone * gain).clamp(0.0, 1.0)
+        })
+    };
 
-    if std::env::var_os("GRAINBASE_STAGE_DUMP").is_some() {
-        // Stage -1: the decoded linear input itself, before density.
-        let _ = std::fs::create_dir_all("/tmp/opencode/stages");
-        let mut input_copy = image.data.clone();
-        for value in &mut input_copy {
-            *value = value.clamp(0.0, 1.0);
+    let width = image.width as usize;
+    let height = image.height as usize;
+    let (pixels, _remainder) = image.data.as_chunks::<3>();
+
+    // Corrected densities as planes. The chroma denoise needs the neighbours,
+    // and the placement then reads a plane instead of redoing the transform.
+    let mut planes = [
+        vec![0.0f32; pixels.len()],
+        vec![0.0f32; pixels.len()],
+        vec![0.0f32; pixels.len()],
+    ];
+    // With a measured print curve and a grade, the planes are the frame's
+    // *normalized* positions, not densities. This path is experimental: it needs
+    // a profile fitted in the same normalized space, which is not shippable
+    // until the dense-end reference is chroma-gated (see the handoff).
+    let normalize = settings.grade.filter(|_| settings.tone_curve.is_some());
+    for (index, pixel) in pixels.iter().enumerate() {
+        let density = [
+            density_of(pixel[0], base.transmittance[0]),
+            density_of(pixel[1], base.transmittance[1]),
+            density_of(pixel[2], base.transmittance[2]),
+        ];
+        let positions: [f32; 3] = std::array::from_fn(|channel| match normalize {
+            Some(grade) => grade.normalized_position(channel, density[channel] - floor[channel]),
+            None => density[channel] - floor[channel],
+        });
+        let corrected = mix(crosstalk, positions);
+        for channel in 0..3 {
+            planes[channel][index] = corrected[channel];
         }
-        let image = LinearImage::new(image.width, image.height, input_copy).expect("same dims");
-        if let Err(err) = crate::encode::encode(&image, "/tmp/opencode/stages/stage--1.png") {
+    }
+
+    let dumping = std::env::var_os("GRAINBASE_STAGE_DUMP").is_some();
+    let before_denoise = if dumping { Some(planes.clone()) } else { None };
+
+    denoise::denoise_density(&mut planes, width, height, settings.density_denoise);
+
+    if dumping {
+        dump_stages(image, base, &planes, before_denoise.as_ref(), &place);
+    }
+
+    // One shared toe from paper black to the measured black patch. The first
+    // knot is the black *patch*, not paper black: the film base is black, so
+    // content between the base and the black patch must descend to 0. A shared
+    // luma toe keeps the three channels together; a per-channel toe would let
+    // near-black noise become a tint.
+    let toe = settings.tone_curve.and_then(|curve| {
+        let black = [
+            curve.density()[0][0],
+            curve.density()[1][0],
+            curve.density()[2][0],
+        ];
+        let luma = 0.2126 * black[0] + 0.7152 * black[1] + 0.0722 * black[2];
+        (luma > 1e-5).then_some(luma)
+    });
+    let mut out = vec![0.0f32; pixels.len() * 3];
+    for index in 0..pixels.len() {
+        let mut placed = place([planes[0][index], planes[1][index], planes[2][index]]);
+        if let Some(toe) = toe {
+            let luma =
+                0.2126 * planes[0][index] + 0.7152 * planes[1][index] + 0.0722 * planes[2][index];
+            let factor = (luma / toe).clamp(0.0, 1.0);
+            for value in &mut placed {
+                *value *= factor;
+            }
+        }
+        out[index * 3..index * 3 + 3].copy_from_slice(&placed);
+    }
+    LinearImage::new(image.width, image.height, out).expect("same dims")
+}
+
+/// Writes the diagnostic stage images, when the environment asks for them.
+///
+/// Debug surface only: stages -1 (decoded), 0 (measured density), 1 (corrected
+/// after denoise), 3 (before denoise) and 2 (placed positive), as display-encoded
+/// PNGs. The caller decides whether it runs; this owns the dump's arithmetic so
+/// the conversion core stays readable.
+fn dump_stages(
+    image: &LinearImage,
+    base: &FilmBase,
+    planes: &[Vec<f32>; 3],
+    before_denoise: Option<&[Vec<f32>; 3]>,
+    place: &dyn Fn([f32; 3]) -> [f32; 3],
+) {
+    let (pixels, _remainder) = image.data.as_chunks::<3>();
+    let _ = std::fs::create_dir_all("/tmp/opencode/stages");
+    let write = |stage: &str, data: Vec<f32>| {
+        let dump = LinearImage::new(image.width, image.height, data).expect("same dims");
+        if let Err(err) =
+            crate::encode::encode(&dump, format!("/tmp/opencode/stages/stage-{stage}.png"))
+        {
             eprintln!("stage dump failed: {err}");
         }
-    }
-
-    if std::env::var_os("GRAINBASE_STAGE_DUMP").is_some() {
-        let width = image.width as usize;
-        let height = image.height as usize;
-        let (pixels, _remainder) = image.data.as_chunks::<3>();
-        let _ = std::fs::create_dir_all("/tmp/opencode/stages");
-        for stage in 0..3 {
-            let mut out = vec![0.0f32; width * height * 3];
-            for (index, pixel) in pixels.iter().enumerate() {
-                let density = [
-                    density_of(pixel[0], base.transmittance[0]),
-                    density_of(pixel[1], base.transmittance[1]),
-                    density_of(pixel[2], base.transmittance[2]),
-                ];
-                let corrected = mix(crosstalk, density);
-                let value = match stage {
-                    0 => [
-                        density[0].clamp(0.0, 1.0),
-                        density[1].clamp(0.0, 1.0),
-                        density[2].clamp(0.0, 1.0),
-                    ],
-                    1 => [
-                        corrected[0].clamp(0.0, 1.0),
-                        corrected[1].clamp(0.0, 1.0),
-                        corrected[2].clamp(0.0, 1.0),
-                    ],
-                    _ => [
-                        render(corrected[0], floor[0], density_max[0], curve.as_ref(), 0),
-                        render(corrected[1], floor[1], density_max[1], curve.as_ref(), 1),
-                        render(corrected[2], floor[2], density_max[2], curve.as_ref(), 2),
-                    ],
-                };
-                out[index * 3..index * 3 + 3].copy_from_slice(&value);
-            }
-            let image = LinearImage::new(image.width, image.height, out).expect("same dims");
-            if let Err(err) =
-                crate::encode::encode(&image, format!("/tmp/opencode/stages/stage-{stage}.png"))
-            {
-                eprintln!("stage dump failed: {err}");
-            }
+    };
+    let interleave = |source: &[Vec<f32>; 3], map: &dyn Fn([f32; 3]) -> [f32; 3]| {
+        let mut data = vec![0.0f32; pixels.len() * 3];
+        for index in 0..pixels.len() {
+            let value = map([source[0][index], source[1][index], source[2][index]]);
+            data[index * 3..index * 3 + 3].copy_from_slice(&value);
         }
-    }
+        data
+    };
+    let clamp = |value: [f32; 3]| value.map(|channel| channel.clamp(0.0, 1.0));
 
-    image.map_rgb(|[red, green, blue]| {
-        let density = [
-            density_of(red, base.transmittance[0]),
-            density_of(green, base.transmittance[1]),
-            density_of(blue, base.transmittance[2]),
-        ];
-        let corrected = mix(crosstalk, density);
-        [
-            render(corrected[0], floor[0], density_max[0], curve.as_ref(), 0),
-            render(corrected[1], floor[1], density_max[1], curve.as_ref(), 1),
-            render(corrected[2], floor[2], density_max[2], curve.as_ref(), 2),
-        ]
-    })
+    let mut input_copy = image.data.clone();
+    for value in &mut input_copy {
+        *value = value.clamp(0.0, 1.0);
+    }
+    write("-1", input_copy);
+
+    let measured: [Vec<f32>; 3] = std::array::from_fn(|channel| {
+        pixels
+            .iter()
+            .map(|pixel| density_of(pixel[channel], base.transmittance[channel]))
+            .collect()
+    });
+    write("0", interleave(&measured, &clamp));
+    write("1", interleave(planes, &clamp));
+    if let Some(before) = before_denoise {
+        write("3", interleave(before, &clamp));
+    }
+    write("2", interleave(planes, &|corrected| place(corrected)));
 }
 
 /// Dispatches to the pipeline selected by [`FilmMode`].
@@ -651,10 +867,10 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             density_max: Some([DEFAULT_DENSITY_MAX; 3]),
-            // The placement tests assert exact placed values; chroma denoise
-            // is a smoothing pass the dispatcher adds around the inversion,
-            // tested separately.
-            chroma_denoise: 0.0,
+            // The placement tests assert exact placed values; denoise is a
+            // smoothing pass around the inversion, tested separately.
+            chroma_denoise: 5.0,
+            density_denoise: 0.0,
             ..Settings::default()
         }
     }
@@ -764,12 +980,131 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_toe_keeps_shadows_neutral_and_black_at_the_base() {
+        // Black patch at density 0.1, tone 0.09. A shadow at half the black
+        // patch's density renders half that tone on every channel (neutral),
+        // and the film base is paper black, not the black patch's tone.
+        let curve = tone::ToneCurve::new(
+            [[0.1, 0.2, 0.4, 0.6, 0.8, 1.0]; 3],
+            [0.09, 0.2, 0.4, 0.6, 0.8, 0.92],
+        )
+        .expect("valid curve");
+        let settings = Settings {
+            tone_curve: Some(curve),
+            ..settings()
+        };
+        let half = 10f32.powf(-0.05);
+        let source = image(&[[1.0, 1.0, 1.0], [half, half, half]]);
+        let result = invert(&source, &base([1.0, 1.0, 1.0]), &settings);
+
+        for channel in 0..3 {
+            assert_close(result.data[channel], 0.0);
+            assert_close(result.data[3 + channel], 0.045);
+        }
+    }
+
+    #[test]
+    fn a_print_exposure_is_a_gain_on_the_print_light() {
+        // Density 1.0 through a ceiling of 2.0 renders 0.5. An exposure of 0.2
+        // logD multiplies the *print* by 10^-0.2 = 0.631, so the black level is
+        // not lifted and shadows keep their separation.
+        let source = image(&[[0.1, 0.1, 0.1], [1.0, 1.0, 1.0]]);
+        let settings = Settings {
+            density_max: Some([2.0; 3]),
+            exposure: Some(0.2),
+            ..settings()
+        };
+        let result = invert(&source, &base([1.0, 1.0, 1.0]), &settings);
+        assert_close(result.data[0], 0.5 * 10f32.powf(-0.2));
+        // The film base is the print's black and stays black.
+        assert_close(result.data[3], 0.0);
+    }
+
+    #[test]
     fn the_default_ceiling_is_the_kodak_anchored_gray() {
         // The default is a fixed physical anchor derived from the published
         // LAD aims, not content percentiles: gray lands at the reference
         // gray, and the film's densest content approaches white.
         assert_eq!(Settings::default().density_max, Some(default_density_max()));
         assert_eq!(Settings::default().density_floor, None);
+    }
+
+    #[test]
+    fn default_render_is_byte_identical_to_the_legacy_linear_path() {
+        let source = image(&[[0.7, 0.4, 0.2], [0.1, 0.9, 0.3]]);
+        let base = base([0.8, 0.5, 0.3]);
+        // The denoise is a separate pass; this test is the bare transform.
+        let settings = Settings {
+            density_denoise: 0.0,
+            ..Settings::default()
+        };
+        assert_eq!(settings.tone_curve, None);
+
+        let result = invert(&source, &base, &settings);
+        let ceilings = default_density_max();
+        let (pixels, _remainder) = source.data.as_chunks::<3>();
+        let expected: Vec<f32> = pixels
+            .iter()
+            .flat_map(|pixel| {
+                [0, 1, 2].map(|channel| {
+                    (density_of(pixel[channel], base.transmittance[channel]) / ceilings[channel])
+                        .clamp(0.0, 1.0)
+                })
+            })
+            .collect();
+        assert_eq!(result.data, expected);
+    }
+
+    #[test]
+    fn a_measured_tone_curve_renders_every_neutral_knot() {
+        let density = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+        let tone = [0.03, 0.15, 0.35, 0.55, 0.75, 0.9];
+        let curve = tone::ToneCurve::new([density; 3], tone).expect("valid curve");
+        let source = image(&density.map(|density| [10f32.powf(-density); 3]));
+        let settings = Settings {
+            density_max: Some([0.01; 3]),
+            gamma: Some([2.0; 3]),
+            pivot_density: Some([0.1; 3]),
+            tone_curve: Some(curve),
+            ..settings()
+        };
+
+        let result = invert(&source, &base([1.0; 3]), &settings);
+        for (knot, expected) in tone.into_iter().enumerate() {
+            for channel in 0..3 {
+                assert_close(result.data[knot * 3 + channel], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_positive_floor_shifts_a_measured_tone_curve_darker() {
+        let density = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+        let tone = [0.03, 0.15, 0.35, 0.55, 0.75, 0.9];
+        let curve = tone::ToneCurve::new([density; 3], tone).expect("valid curve");
+        let source = image(&[[10f32.powf(-0.5); 3]]);
+        let unfloored = Settings {
+            tone_curve: Some(curve),
+            ..settings()
+        };
+        let floored = Settings {
+            density_floor: Some([0.2; 3]),
+            ..unfloored
+        };
+
+        let before = invert(&source, &base([1.0; 3]), &unfloored);
+        let after = invert(&source, &base([1.0; 3]), &floored);
+        for channel in 0..3 {
+            assert!(
+                after.data[channel] < before.data[channel],
+                "channel {channel} did not darken: {} -> {}",
+                before.data[channel],
+                after.data[channel]
+            );
+            // Density 0.5 lies strictly inside the 0.4..0.6 interval; the
+            // metered floor shifts its curve input to 0.3.
+            assert_close(after.data[channel], curve.evaluate(channel, 0.5 - 0.2));
+        }
     }
 
     #[test]

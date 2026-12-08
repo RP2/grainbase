@@ -294,6 +294,12 @@ fn parse_options() -> Result<Options, String> {
         );
     };
 
+    let analytic_curve_override = match (gamma.is_some(), pivot_density.is_some()) {
+        (true, true) => true,
+        (false, false) => false,
+        _ => return Err("--gamma and --pivot-density must be passed together".into()),
+    };
+
     let settings = if let Some(path) = &profile_path {
         let text = std::fs::read_to_string(path)
             .map_err(|err| format!("could not read profile {path}: {err}"))?;
@@ -309,6 +315,11 @@ fn parse_options() -> Result<Options, String> {
         density_floor: density_floor.or(settings.density_floor),
         gamma: gamma.or(settings.gamma),
         pivot_density: pivot_density.or(settings.pivot_density),
+        tone_curve: if analytic_curve_override {
+            None
+        } else {
+            settings.tone_curve
+        },
         ..settings
     };
 

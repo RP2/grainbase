@@ -52,6 +52,24 @@ doc comment where it lives; the summary lives here.
   frames. Kept only as the reference a fitted profile is anchored to.
 - **Percentile auto-bounds** (RapidRAW-style): content-derived white points
   compensate for exposure, which grainbase rejects.
+- **Per-frame black point from the picture border.** Measured the unexposed
+  film beside the picture and used its density as the frame's floor, to put the
+  border on the curve's toe and stop the red toe amplifying border noise. It did
+  stop the dots (border σ 7.6 → 2.2 of 255, and neutral) but the border is a few
+  hundredths of a density *darker* than the film at the picture centre, so the
+  correction darkened the whole frame (2116 mean 35.6 → 22.4 against the lab's
+  30.8). The offset is illumination falloff across the scan, not exposure: a
+  global floor cannot correct a spatial falloff. Needs a flat field, not a floor.
+  Reverted 2026-12-07.
+- **Malvar-He-Cutler demosaic in place of rawler's PPG.** Implemented from the
+  published 5×5 kernels and measured against PPG on the same CFA
+  (`malvar_he_cutler` harness, 2026-12-07): identical patch means to four
+  decimals, and MHC's per-channel and chroma standard deviations equal or
+  *higher* on every region (chart N3.5 blue-minus-green σ 0.035 → 0.049; flat
+  unexposed film 0.023 → 0.031). The flat-field chroma mottle is already in the
+  capture, and the visible red dots come from the red channel's compressed
+  density range being amplified by the placement toe, not from the demosaic.
+  Not adopted; decoding keeps rawler's pipeline.
 
 ## Maintenance
 

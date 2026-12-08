@@ -71,6 +71,62 @@ impl LinearImage {
         })
     }
 
+    /// Returns a copy whose long side is at most `max_long`.
+    ///
+    /// A whole-number box average: the smallest integer factor that brings the
+    /// long side under the limit, averaging each `factor × factor` block. A
+    /// remainder smaller than one block is dropped. A long side already within
+    /// the limit is left untouched, and a zero limit is ignored. This is the
+    /// delivery stage — at 2000 px the same noise measures 2.7× lower because
+    /// nine source pixels are averaged into one, which is what a screen shows
+    /// anyway.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the derived dimensions contradicted the sample count,
+    /// which cannot happen for whole-block averaging.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "the derived dimensions are the source's own, and a box average does not need more precision"
+    )]
+    #[must_use]
+    pub fn downscaled(&self, max_long: u32) -> Self {
+        let long = self.width.max(self.height);
+        if max_long == 0 || long <= max_long {
+            return self.clone();
+        }
+        let factor = long.div_ceil(max_long) as usize;
+        let source_width = self.width as usize;
+        let width = source_width / factor;
+        let height = self.height as usize / factor;
+        if width == 0 || height == 0 {
+            return self.clone();
+        }
+
+        let (pixels, _remainder) = self.data.as_chunks::<3>();
+        let mut data = Vec::with_capacity(width * height * 3);
+        let count = (factor * factor) as f64;
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = [0.0f64; 3];
+                for source_y in 0..factor {
+                    for source_x in 0..factor {
+                        let pixel =
+                            pixels[(y * factor + source_y) * source_width + x * factor + source_x];
+                        for (slot, value) in sum.iter_mut().zip(pixel.iter()) {
+                            *slot += f64::from(*value);
+                        }
+                    }
+                }
+                for value in sum {
+                    data.push((value / count) as f32);
+                }
+            }
+        }
+        LinearImage::new(width as u32, height as u32, data).expect("derived dimensions")
+    }
+
     /// Derives a new image by transforming each pixel.
     ///
     /// Dimensions and the sample-count invariant are preserved by construction,
@@ -296,6 +352,41 @@ mod tests {
         let twice = image.transposed().transposed();
         assert_eq!((twice.width, twice.height), (3, 2));
         assert_eq!(reds(&twice), reds(&image));
+    }
+
+    /// A 4x2 image whose red channel runs 1..=8 row-major, so a block average
+    /// has a hand-checkable value.
+    fn wide() -> LinearImage {
+        let data = (1..=8u16)
+            .flat_map(|value| [f32::from(value), 0.0, 0.0])
+            .collect();
+        LinearImage::new(4, 2, data).expect("well-formed")
+    }
+
+    #[test]
+    fn downscale_averages_whole_blocks() {
+        // Factor two: the long side falls 4 -> 2, each output pixel is the mean
+        // of a 2x2 block. Blocks are [1,2,5,6] and [3,4,7,8].
+        let scaled = wide().downscaled(2);
+        assert_eq!((scaled.width, scaled.height), (2, 1));
+        assert_eq!(reds(&scaled), [3.5, 5.5]);
+    }
+
+    #[test]
+    fn downscale_keeps_an_image_that_already_fits() {
+        let image = wide();
+        let kept = image.downscaled(4);
+        assert_eq!((kept.width, kept.height), (4, 2));
+        assert_eq!(reds(&kept), reds(&image));
+        assert_eq!(reds(&image.downscaled(0)), reds(&image));
+    }
+
+    #[test]
+    fn downscale_never_returns_an_empty_image() {
+        let tiny = LinearImage::new(2, 2, vec![0.5; 12]).expect("well-formed");
+        let scaled = tiny.downscaled(1);
+        assert_eq!((scaled.width, scaled.height), (1, 1));
+        assert_eq!(scaled.data.len(), 3);
     }
 
     #[test]
