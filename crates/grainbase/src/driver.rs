@@ -48,13 +48,19 @@ const MAX_EXPOSURE_DENSITY: f32 = 0.4;
 
 /// Largest per-frame cast correction, in log10 density.
 ///
-/// A cast is a small printer filtration; a large deviation is scene colour and
-/// must not be neutralised. This bound and the confidence ramp below are what
-/// separate a cast from a genuinely one-colour scene.
-const MAX_CAST_DENSITY: f32 = 0.10;
+/// The reference implementation's midtone cast bound (`midtone_cast_max_offset`
+/// = 0.20). A cast is small area-wide filtration; a larger
+/// deviation is scene colour. The confidence ramp below is ours: the reference
+/// excludes foliage/sky/water by hue, which this renderer does not port, so the
+/// magnitude fade is the guard that keeps a one-colour scene neutral.
+const MAX_CAST_DENSITY: f32 = 0.20;
 
 /// Deviation at which the cast correction falls to zero, and the width of that
 /// ramp: below `CAST_FULL` the frame is corrected fully, at `CAST_NONE` never.
+///
+/// Ours, not the reference's (which gates by hue): measured on the fixtures, a
+/// genuine cast sits well under 0.05 logD while a one-colour scene is far past
+/// 0.20, so the ramp prefers no correction when the frame is ambiguous.
 const CAST_FULL: f32 = 0.05;
 const CAST_NONE: f32 = 0.20;
 

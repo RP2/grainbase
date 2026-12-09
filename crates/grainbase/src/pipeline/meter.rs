@@ -298,8 +298,13 @@ pub fn level(
         .collect();
     // The median is used, not the integral: a frame whose scan includes a dark
     // rebate pulls a mean down (measured: 2115's correction halved and it
-    // printed brighter), while the median ignores that minority. A textured-cell
-    // level is the principled next step; it needs the picture, not the rebate.
+    // printed brighter), while the median ignores that minority.
+    //
+    // The reference's activity-gated P5-P95 textured midpoint was also ported
+    // and measured (2026-12-09): on 2115 its offset fell to 0.087 against the
+    // median's 0.137, and the frame printed 170/149/102 instead of 161/141/97
+    // (lab 119/105/83). Recorded as worse and reverted; the remaining 2115 gap
+    // is the print's contrast, not this statistic.
     luma.sort_unstable_by(f32::total_cmp);
     let middle = luma.len() / 2;
     Some(if luma.len().is_multiple_of(2) {
