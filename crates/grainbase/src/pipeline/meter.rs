@@ -275,7 +275,7 @@ fn density_of(value: f32, base: f32) -> f32 {
 
 /// The frame's median luma density over the region, from block means.
 ///
-/// The level an automatic print reads: a robust middle of the picture, on the
+/// The level an automatic print reads: a robust middle of the picture on the
 /// same corrected-density axis the print curve uses. Per frame by construction;
 /// nothing outside the frame is involved. Rec. 709 luma weights.
 #[must_use]
@@ -296,6 +296,10 @@ pub fn level(
             0.2126 * corrected[0] + 0.7152 * corrected[1] + 0.0722 * corrected[2]
         })
         .collect();
+    // The median is used, not the integral: a frame whose scan includes a dark
+    // rebate pulls a mean down (measured: 2115's correction halved and it
+    // printed brighter), while the median ignores that minority. A textured-cell
+    // level is the principled next step; it needs the picture, not the rebate.
     luma.sort_unstable_by(f32::total_cmp);
     let middle = luma.len() / 2;
     Some(if luma.len().is_multiple_of(2) {
