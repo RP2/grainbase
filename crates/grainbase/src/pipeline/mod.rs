@@ -203,6 +203,13 @@ pub struct Settings {
     /// belongs to the frame.
     pub exposure: Option<f32>,
 
+    /// Per-frame cast correction, in log10 density units per channel.
+    ///
+    /// The driver measures it from the frame's low-chroma blocks against the
+    /// profile's neutral axis and bounds it; never pooled. Positive offsets mean
+    /// that channel is denser than neutral and print brighter. `None` = none.
+    pub cast: Option<[f32; 3]>,
+
     /// The calibration frame's median luma density: the exposure reference.
     ///
     /// `fit` writes it from the chart frame, so every frame of a roll is placed
@@ -232,6 +239,7 @@ impl Default for Settings {
             chroma_denoise: 5.0,
             density_denoise: 0.0,
             exposure: None,
+            cast: None,
             key_density: None,
             grade: None,
         }
@@ -474,8 +482,9 @@ pub fn invert(image: &LinearImage, base: &FilmBase, settings: &Settings) -> Line
             None => density[channel] - floor[channel],
         });
         let corrected = mix(crosstalk, positions);
+        let cast = settings.cast.unwrap_or([0.0; 3]);
         for channel in 0..3 {
-            planes[channel][index] = corrected[channel];
+            planes[channel][index] = corrected[channel] - cast[channel];
         }
     }
 

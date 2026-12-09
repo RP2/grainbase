@@ -46,6 +46,18 @@ const BASE_SAMPLE: usize = 3;
 /// deliberately dark scene from being rescued into daylight.
 const MAX_EXPOSURE_DENSITY: f32 = 0.4;
 
+/// Largest per-frame cast correction, in log10 density.
+///
+/// A cast is a small printer filtration; a large deviation is scene colour and
+/// must not be neutralised. This bound and the confidence ramp below are what
+/// separate a cast from a genuinely one-colour scene.
+const MAX_CAST_DENSITY: f32 = 0.10;
+
+/// Deviation at which the cast correction falls to zero, and the width of that
+/// ramp: below `CAST_FULL` the frame is corrected fully, at `CAST_NONE` never.
+const CAST_FULL: f32 = 0.05;
+const CAST_NONE: f32 = 0.20;
+
 /// What to convert, and where to put it.
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
@@ -490,6 +502,20 @@ pub fn convert_frame(
         Some(base) => exposed_settings(settings, &uncropped, base, &frame),
         None => *settings,
     };
+    // The frame's colour against the profile's neutral axis. Per frame, bounded:
+    // a cast is small area-wide filtration, not scene colour.
+    if let (Some(axis), Some(base)) = (neutral_axis(&frame_settings), base) {
+        let region = frame.sample_region().exposure_region(&uncropped, base);
+        if let Some(cast) = cast_correction(
+            &uncropped,
+            base,
+            region.rect_fractions(&uncropped),
+            frame_settings.crosstalk,
+            axis,
+        ) {
+            frame_settings.cast = Some(cast);
+        }
+    }
     if meter
         && mode != FilmMode::Slide
         && let Some(base) = base
@@ -505,6 +531,12 @@ pub fn convert_frame(
         frame_settings = graded_settings(&frame_settings, &uncropped, base, &frame);
     }
 
+    if std::env::var_os("GRAINBASE_TRACE").is_some() {
+        eprintln!(
+            "trace: exposure {:?} cast {:?}",
+            frame_settings.exposure, frame_settings.cast
+        );
+    }
     // One dispatcher for every mode; slide's normalize option rides alongside
     // the settings, since it is not part of the color model.
     let source = cropped.as_ref().unwrap_or(&uncropped);
@@ -687,6 +719,68 @@ fn exposed_settings(
     };
     settings.exposure = Some((level - key).clamp(-MAX_EXPOSURE_DENSITY, MAX_EXPOSURE_DENSITY));
     settings
+}
+
+/// The profile's neutral axis: the per-channel density offset of a neutral.
+///
+/// The fitted neutral ramp's knots give, per channel, the density a gray
+/// occupies. Their offsets from the three-channel mean are the film's own
+/// neutral shape (the LAD imbalance), which is what a frame's neutrals are
+/// compared with — never with equality, which would neutralise a film cast into
+/// the scene's opposite.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the knot count is six, exactly representable in f32"
+)]
+fn neutral_axis(settings: &Settings) -> Option<[f32; 3]> {
+    let curve = settings.tone_curve?;
+    let knots = curve.density();
+    let mean: [f32; 3] = std::array::from_fn(|channel| {
+        knots[channel].iter().sum::<f32>() / pipeline::tone::KNOTS as f32
+    });
+    let centre = (mean[0] + mean[1] + mean[2]) / 3.0;
+    Some(mean.map(|value| value - centre))
+}
+
+/// The frame's cast against `axis`, from its block medians, bounded.
+///
+/// Blocks are used, not pixels: a cast is large-area, while grain and dust are
+/// not. The per-channel deviation of a block from the profile's neutral shape is
+/// measured and the median taken, so a minority of coloured content cannot set
+/// it. The correction fades out as the deviation grows: a large, consistent
+/// deviation is scene colour, not a cast.
+fn cast_correction(
+    image: &LinearImage,
+    base: &FilmBase,
+    rect: [f32; 4],
+    crosstalk: [[f32; 3]; 3],
+    axis: [f32; 3],
+) -> Option<[f32; 3]> {
+    let blocks = pipeline::meter::blocks(image, base, rect);
+    if blocks.len() < pipeline::meter::MIN_BLOCKS {
+        return None;
+    }
+    let mut deviations: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for block in &blocks {
+        let corrected = pipeline::mix(crosstalk, block.density);
+        let mean = (corrected[0] + corrected[1] + corrected[2]) / 3.0;
+        for (channel, values) in deviations.iter_mut().enumerate() {
+            values.push(corrected[channel] - mean - axis[channel]);
+        }
+    }
+    let median: [f32; 3] = std::array::from_fn(|channel| {
+        let values = &mut deviations[channel];
+        values.sort_unstable_by(f32::total_cmp);
+        let middle = values.len() / 2;
+        if values.len().is_multiple_of(2) {
+            f32::midpoint(values[middle - 1], values[middle])
+        } else {
+            values[middle]
+        }
+    });
+    let magnitude = median.iter().map(|value| value.abs()).fold(0.0, f32::max);
+    let confidence = ((CAST_NONE - magnitude) / (CAST_NONE - CAST_FULL)).clamp(0.0, 1.0);
+    Some(median.map(|value| (value * confidence).clamp(-MAX_CAST_DENSITY, MAX_CAST_DENSITY)))
 }
 
 /// The settings with the frame's metered printer point folded in, or unchanged
@@ -1068,6 +1162,54 @@ mod tests {
             calibration.base, None,
             "a manual base must not be overridden by the pool"
         );
+    }
+
+    #[test]
+    fn a_small_cast_is_measured_against_the_neutral_axis() {
+        // A frame a touch warm: red lower density, blue higher. The axis is zero
+        // (a neutral profile), so the correction is the deviation itself.
+        let base = FilmBase {
+            transmittance: [1.0; 3],
+        };
+        let density = [0.50f32, 0.52, 0.54];
+        let value: Vec<f32> = (0..128 * 128)
+            .flat_map(|_| density.map(|d| 10f32.powf(-d)))
+            .collect();
+        let image = LinearImage::new(128, 128, value).expect("well-formed");
+        let cast = cast_correction(
+            &image,
+            &base,
+            [0.0, 0.0, 1.0, 1.0],
+            pipeline::IDENTITY,
+            [0.0; 3],
+        )
+        .expect("blocks");
+        assert!((cast[0] + 0.02).abs() < 1e-3, "got {cast:?}");
+        assert!(cast[1].abs() < 1e-3, "got {cast:?}");
+        assert!((cast[2] - 0.02).abs() < 1e-3, "got {cast:?}");
+    }
+
+    #[test]
+    fn a_strong_colour_is_not_neutralised() {
+        // A genuinely one-colour frame: the deviation is far past the ramp, so
+        // the correction is zero rather than washing the scene to gray.
+        let base = FilmBase {
+            transmittance: [1.0; 3],
+        };
+        let density = [0.2f32, 0.5, 1.4];
+        let value: Vec<f32> = (0..128 * 128)
+            .flat_map(|_| density.map(|d| 10f32.powf(-d)))
+            .collect();
+        let image = LinearImage::new(128, 128, value).expect("well-formed");
+        let cast = cast_correction(
+            &image,
+            &base,
+            [0.0, 0.0, 1.0, 1.0],
+            pipeline::IDENTITY,
+            [0.0; 3],
+        )
+        .expect("blocks");
+        assert!(cast.iter().all(|value| value.abs() < 1e-6), "got {cast:?}");
     }
 
     #[test]
