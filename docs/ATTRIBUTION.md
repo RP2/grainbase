@@ -71,6 +71,15 @@ doc comment where it lives; the summary lives here.
   grey haze but made near-black noise a tint: red's black patch sits at the base
   so red clamped while green and blue descended, and the blue-patch sd(R−G)
   doubled (6.3 → 12.0). One shared luma toe is the correct form.
+- **Auto Grade contrast on the absolute chart print.** The reference's grade
+  shape (blend the textured P10–P90 range 0.4 toward a nominal 0.9 logD, cap
+  1.2×) was ported and applied as a contrast factor about the frame's level.
+  Measured 2026-12-09: chart chromatic 16.8 → 19.4, neutral 4.1 → 15.4, and
+  2115's p1/p5/p10 collapsed to 0 because shadow densities were pushed below the
+  toe. The reference's grade is part of a *normalized* print; on our absolute,
+  chart-fitted curve it distorts the calibration itself. Reverted. The remaining
+  shadow contrast needs a normalized print or the paper model, not a density
+  stretch.
 - **Density (luminance) denoise as the colour-noise fix.** It filters film grain
   along with sensor noise, and the colour is made upstream — at the unmix and the
   per-channel print slopes. Delivered chroma denoise (Lab a*/b*, L untouched) is
