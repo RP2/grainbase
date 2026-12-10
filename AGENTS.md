@@ -46,6 +46,25 @@ Each rule is paid for by a failed attempt on 2026-10-17.
 - **A rejected technique is a deliverable.** Record it in `ATTRIBUTION.md` →
   Rejected techniques so the next session does not rebuild it.
 
+## External knowledge and licensing
+
+- **Behaviour, never expression.** Read reference documentation/source to learn
+  a method; write our own code. No line-by-line copying, no mirrored
+  identifiers/comments/structure, no copied data tables (profiles, paper
+  parameters, spectral tables). Bundled data from other projects can carry
+  share-alike licences and would contaminate this repo's licence.
+- **Every mechanism is recorded** in `docs/ATTRIBUTION.md`: source, licence,
+  what was taken as behaviour, and whether each constant is documented or ours
+  and measured. Rejected variants go there too, with their measurements.
+- **Patents are separate from copyright.** Check a mechanism's patent status
+  before shipping it; implement from the patent text or literature, not from
+  another implementation.
+- **Calibration is data, not code.** The core ships the model, the loader, the
+  fit tool and generic model-derived defaults; fitted/stock profiles are
+  separate assets and never belong in this repo.
+- **This repo is AGPL-3.0-or-later.** Anything that runs it over a network
+  inherits AGPL §13 for the core.
+
 ## Commands
 
 Canonical invocations. Use `just` when installed; cargo flags identical to CI either way.
